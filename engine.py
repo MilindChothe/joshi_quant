@@ -421,11 +421,34 @@ class Engine:
         return None
 
     def _enter_legs(self, signal, spot, cfg):
-        mode = str(cfg.get("MODE","paper")).lower()
-        prem1 = as_float(cfg.get("SHORT_PREMIUM_1",50),50)
-        prem2 = as_float(cfg.get("SHORT_PREMIUM_2",30),30)
-        wd = as_int(cfg.get("EXPIRY_WEEKDAY",1),1)
-        nxt = as_bool(cfg.get("USE_NEXT_WEEKLY",True))
+        mode = str(cfg.get("MODE", "paper")).lower()
+        prem1 = as_float(cfg.get("SHORT_PREMIUM_1", 50), 50)
+        prem2 = as_float(cfg.get("SHORT_PREMIUM_2", 30), 30)
+        sl1 = as_float(cfg.get("SL_POINTS_1", 15), 15)
+        sl2 = as_float(cfg.get("SL_PCT_2", 25), 25)
+        active = str(cfg.get("ACTIVE_LEGS", "BOTH") or "BOTH").strip().upper()
+        if active in ("1", "LEG1"):
+            use_leg1, use_leg2 = True, False
+        elif active in ("2", "LEG2"):
+            use_leg1, use_leg2 = False, True
+        else:
+            use_leg1, use_leg2 = True, True
+        if prem1 <= 0:
+            use_leg1 = False
+        if prem2 <= 0:
+            use_leg2 = False
+        if not (use_leg1 or use_leg2):
+            self.log("no active legs configured (ACTIVE_LEGS / SHORT_PREMIUM <= 0), entry skipped")
+            return
+
+        targets = []
+        if use_leg1:
+            targets.append(("LEG1", prem1, sl1, 0))
+        if use_leg2:
+            targets.append(("LEG2", prem2, 0, sl2))
+
+        wd = as_int(cfg.get("EXPIRY_WEEKDAY", 1), 1)
+        nxt = as_bool(cfg.get("USE_NEXT_WEEKLY", True))
         # Live NSE calendar first (holiday-adjusted: 19-Oct, 27-Oct...).
         # Weekday math fallback only if chain unreachable.
         try:
@@ -436,41 +459,42 @@ class Engine:
         opt = "PE" if signal == "LONG" else "CE"  # long->sell PUT, short->sell CALL
         # LIVE-ONLY entries: strikes + premiums from NSE chain prints. No model.
         # If chain blocked or no strikes <= target, no entry this signal.
+        picked = []
         try:
             from option_chain import fetch_chain_v3, pick_strikes
             ch, _ = fetch_chain_v3("NIFTY", expiry)
-            picks50 = pick_strikes(ch, prem1)
-            picks30 = pick_strikes(ch, prem2)
-            # picks30 CE/PE are also <=30 (subset); use per-target picks
-            c1 = picks50["CE"] if opt == "CE" else picks50["PE"]
-            c2 = picks30["CE"] if opt == "CE" else picks30["PE"]
-            if not (c1 and c2):
-                self.log(f"chain {expiry}: no strikes <={prem1}/{prem2}, entry skipped")
-                return
-            (k1, px1), (k2, px2) = c1, c2
+            for tag, prem, sl_pts, sl_pct in targets:
+                picks = pick_strikes(ch, prem)
+                c = picks["CE"] if opt == "CE" else picks["PE"]
+                if not c:
+                    self.log(f"chain {expiry}: no strike <={prem} for {tag}, entry skipped")
+                    return
+                picked.append((tag, c[0], c[1], sl_pts, sl_pct))
         except Exception as e:
             self.log(f"chain fetch failed, entry skipped: {str(e)[:120]}")
             return
-        p1 = self.paper.open_short(opt, k1, expiry, px1, spot, "LEG1")
-        p2 = self.paper.open_short(opt, k2, expiry, px2, spot, "LEG2")
+
+        paper_legs = []
+        for tag, kk, pxx, sl_pts, sl_pct in picked:
+            leg = self.paper.open_short(opt, kk, expiry, pxx, spot, tag)
+            paper_legs.append((leg, kk, pxx, sl_pts, sl_pct))
+
         self._last_ltp = time.time()  # entry prints are fresh
         with self.lock:
             self.state["ltp_time"] = now_tz().strftime("%H:%M:%S")
-        self.log(f"{signal}: SHORT {opt} {k1}@{px1} / {k2}@{px2} "
-                 f"(target <={prem1}/{prem2}) spot {spot:.0f} expiry {expiry} [LIVE-CHAIN]")
+        legs_desc = " / ".join(f"{kk}@{pxx}" for _, kk, pxx, _, _ in paper_legs)
+        targets_desc = "/".join(str(p) for _, p, _, _ in targets)
+        self.log(f"{signal}: SHORT {opt} {legs_desc} "
+                 f"(active={active}, target <={targets_desc}) spot {spot:.0f} expiry {expiry} [LIVE-CHAIN]")
         with self.lock:
             self.state["expiry"] = str(expiry)
         if mode == "live":
             if self.kotak and self.kotak.logged_in:
                 try:
-                    from config import as_float as _f
                     qty = self.paper.lot_qty * self.paper.lots
                     prod = cfg.get("PRODUCT", "MIS")
-                    sl1 = _f(cfg.get("SL_POINTS_1", 15), 15)
-                    sl2 = _f(cfg.get("SL_PCT_2", 25), 25)
                     live_legs = []  # paper legs with live orders successfully placed
-                    for paper_leg, kk, pxx, sl_pts, sl_pct in [
-                            (p1, k1, px1, sl1, 0), (p2, k2, px2, 0, sl2)]:
+                    for paper_leg, kk, pxx, sl_pts, sl_pct in paper_legs:
                         sym = self.kotak.find_option_symbol(kk, opt, expiry)
                         if not sym:
                             self.log(f"WARNING: no broker symbol for {kk}{opt} - removing phantom paper leg")
@@ -502,19 +526,19 @@ class Engine:
                         live_legs.append(paper_leg)
                         self.log(f"LIVE SELL {sym} qty {qty} @ {pxx-0.5:.1f} order_id={sell_oid} "
                                  f"| SL trigger={sl_res['trigger']} limit={sl_res['limit']} order_id={sl_oid}")
-                    # CRITICAL: if one leg succeeded and other failed, cover the successful leg
-                    # to avoid an open one-sided short at the broker
-                    if len(live_legs) == 1:
-                        self.log("LIVE: only one leg placed - covering the successful leg to avoid one-sided short")
+                    # CRITICAL: if 2 legs were planned and only 1 succeeded, cover the successful leg
+                    # to avoid an unintended one-sided short at the broker
+                    if 0 < len(live_legs) < len(paper_legs):
+                        self.log("LIVE: partial leg placement - covering successful leg to avoid one-sided short")
                         shut = [live_legs[0]]
                         self.paper.close(live_legs[0]["id"], reason="leg-failed")
                         self.record_closed(shut, "leg-failed")
                         self._live_cover_all(cfg, shut, "single-leg-fail")
                     elif len(live_legs) == 0:
-                        self.log("LIVE: both legs failed - no positions opened")
+                        self.log("LIVE: order placement failed - no positions opened")
                 except Exception as e:
                     self.log(f"live sell failed: {e} - removing all paper legs for this entry")
-                    for p in [p1, p2]:
+                    for p, *_ in paper_legs:
                         try:
                             self.paper.close(p["id"], reason="live-error")
                         except Exception:

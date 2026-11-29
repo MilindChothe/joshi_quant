@@ -187,6 +187,11 @@ def main():
                 edited["SMA_PERIOD"] = st.text_input("SMA_PERIOD", cfg.get("SMA_PERIOD", "20"))
                 edited["SMA_THRESHOLD_PCT"] = st.text_input("SMA_THRESHOLD_PCT", cfg.get("SMA_THRESHOLD_PCT", "0.1"))
             with col2:
+                leg_opts = ["BOTH", "LEG1", "LEG2"]
+                cur_leg = str(cfg.get("ACTIVE_LEGS", "BOTH")).strip().upper()
+                if cur_leg not in leg_opts:
+                    cur_leg = "BOTH"
+                edited["ACTIVE_LEGS"] = st.selectbox("ACTIVE_LEGS", leg_opts, index=leg_opts.index(cur_leg))
                 edited["PRODUCT"] = st.selectbox("PRODUCT", ["MIS", "NRML"], index=0 if cfg.get("PRODUCT", "MIS") == "MIS" else 1)
                 edited["SHORT_PREMIUM_1"] = st.text_input("SHORT_PREMIUM_1 (LEG1)", cfg.get("SHORT_PREMIUM_1", "50"))
                 edited["SL_POINTS_1"] = st.text_input("SL_POINTS_1 (LEG1)", cfg.get("SL_POINTS_1", "15"))

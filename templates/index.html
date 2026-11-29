@@ -176,6 +176,11 @@
             <option>MIS</option>
             <option>NRML</option>
           </select></div>
+        <div><label>Active legs (BOTH/LEG1/LEG2)</label><select id="ACTIVE_LEGS">
+            <option>BOTH</option>
+            <option>LEG1</option>
+            <option>LEG2</option>
+          </select></div>
         <div><label>Short premium LEG1 (50)</label><input id="SHORT_PREMIUM_1" value="50"></div>
         <div><label>SL points LEG1 (15)</label><input id="SL_POINTS_1" value="15"></div>
         <div><label>Short premium LEG2 (30)</label><input id="SHORT_PREMIUM_2" value="30"></div>
@@ -243,7 +248,7 @@
     </div>
   </div>
   <script>
-    const F = ["MODE", "TIMEZONE", "ENTRY_TIME", "EXIT_TIME", "TIMEFRAME", "SMA_PERIOD", "SMA_THRESHOLD_PCT", "PRODUCT", "SHORT_PREMIUM_1", "SL_POINTS_1", "SHORT_PREMIUM_2", "SL_PCT_2", "LOTS", "NIFTY_LOT_QTY", "EXPIRY_WEEKDAY", "USE_NEXT_WEEKLY", "LTP_REFRESH_SEC", "CONSOLE_ONLY", "KOTAK_CONSUMER_KEY", "KOTAK_CONSUMER_SECRET", "KOTAK_MOBILE_NUMBER", "KOTAK_UCC", "KOTAK_MPIN", "KOTAK_TOTP_SECRET", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"];
+    const F = ["MODE", "TIMEZONE", "ENTRY_TIME", "EXIT_TIME", "TIMEFRAME", "SMA_PERIOD", "SMA_THRESHOLD_PCT", "PRODUCT", "ACTIVE_LEGS", "SHORT_PREMIUM_1", "SL_POINTS_1", "SHORT_PREMIUM_2", "SL_PCT_2", "LOTS", "NIFTY_LOT_QTY", "EXPIRY_WEEKDAY", "USE_NEXT_WEEKLY", "LTP_REFRESH_SEC", "CONSOLE_ONLY", "KOTAK_CONSUMER_KEY", "KOTAK_CONSUMER_SECRET", "KOTAK_MOBILE_NUMBER", "KOTAK_UCC", "KOTAK_MPIN", "KOTAK_TOTP_SECRET", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"];
     async function refresh() {
       const r = await fetch('/api/status'); const j = await r.json();
       document.getElementById('run').innerText = j.state.running ? 'RUNNING' : 'STOPPED';
