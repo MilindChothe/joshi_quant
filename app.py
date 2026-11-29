@@ -1,6 +1,6 @@
 """Flask web dashboard for 20-SMA intraday option-selling (Kotak Neo live + paper)."""
 from flask import Flask, render_template, request, jsonify
-from config import get_config, save_config, as_bool
+from config import get_config, save_config, as_bool, now_tz, today_tz
 from engine import ENGINE
 from brokers import KotakBroker
 from datetime import datetime
@@ -36,7 +36,7 @@ def publish_ip(note="program started"):
     ENGINE.state["ip_local"] = local
     ENGINE.state["ip_public"] = public
     msg = (f"<b>20-SMA {note}</b>\nPublic IP: <code>{public}</code>\n"
-           f"Local IP: <code>{local}</code>\n{datetime.now().strftime('%d %H:%M:%S')}")
+           f"Local IP: <code>{local}</code>\n{now_tz().strftime('%d %H:%M:%S')}")
     res = send_telegram(cfg.get("TELEGRAM_BOT_TOKEN", ""), cfg.get("TELEGRAM_CHAT_ID", ""), msg)
     ENGINE.log(f"IP published ({note}): public={public} local={local} "
                f"{'telegram OK' if res.get('ok') else res.get('error', 'telegram skipped')}")
@@ -146,9 +146,8 @@ def run_test_order(cfg, totp_code: str = ""):
         print(f"funds fetch skipped: {e}")
 
     from option_chain import resolve_live_expiry, fetch_chain_v3, pick_strikes, spot_from_chain
-    from datetime import date as _date
 
-    expiry = resolve_live_expiry(True) or resolve_expiry(_date.today(), 1, True)
+    expiry = resolve_live_expiry(True) or resolve_expiry(today_tz(), 1, True)
     print(f"expiry: {expiry}")
 
     ch, _ = fetch_chain_v3("NIFTY", expiry)
@@ -191,7 +190,7 @@ def run_test_order(cfg, totp_code: str = ""):
         f"<b>20-SMA LIVE ORDER TEST</b>\n"
         f"SELL {opt} {strike} @ {limit_px} qty {qty} expiry {expiry}\n"
         f"SL trigger {sl_res['trigger']} limit {sl_res['limit']}\n"
-        f"{datetime.now().strftime('%d %b %H:%M:%S')}"
+        f"{now_tz().strftime('%d %b %H:%M:%S')}"
     )
     from telegram_utils import send_telegram
     res = send_telegram(cfg.get("TELEGRAM_BOT_TOKEN", ""), cfg.get("TELEGRAM_CHAT_ID", ""), tg)
@@ -237,7 +236,7 @@ if __name__ == "__main__":
                     "realised": round(ENGINE.paper.realized, 2),
                 }
                 summ["net"] = round(summ["unrealised"] + summ["realised"], 2)
-                print(f"[{datetime.now().strftime('%H:%M:%S')}] "
+                print(f"[{now_tz().strftime('%H:%M:%S')}] "
                       f"mode={st['mode']} signal={st['signal']} spot={st['spot']:.1f} "
                       f"sma={st['sma']:.1f} "
                       f"unrealised={summ['unrealised']:.1f} realised={summ['realised']:.1f} net={summ['net']:.1f} "

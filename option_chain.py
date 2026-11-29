@@ -1,6 +1,7 @@
 """Live NSE option-chain fetch (v3, Oct-2026) + <=target strike picker."""
 import requests
 from datetime import date
+from config import today_tz
 
 BASE = "https://www.nseindia.com"
 HEADERS = {
@@ -71,7 +72,7 @@ def resolve_live_expiry(use_next_weekly: bool = True, today: date = None):
     First expiry >= today = current weekly, second = next weekly.
     Today 14-Oct -> current 19-Oct, next 27-Oct."""
     from datetime import datetime as _dt
-    today = today or date.today()
+    today = today or today_tz()
     info, _ = contract_info("NIFTY")
     dates = []
     for e in info.get("expiryDates", []):

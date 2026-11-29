@@ -1,7 +1,7 @@
 """Paper broker (simulation) + Kotak Neo live broker with same interface."""
 import time
 import uuid
-from datetime import datetime
+from config import now_tz
 
 
 class PaperBroker:
@@ -21,8 +21,8 @@ class PaperBroker:
             "opt": opt, "strike": strike, "expiry": str(expiry),
             "side": "SHORT", "qty": qty, "entry": float(premium),
             "ltp": float(premium), "pnl": 0.0, "tag": tag,
-            "time": datetime.now().strftime("%H:%M:%S"),
-            "entry_time": datetime.now().strftime("%H:%M:%S"),
+            "time": now_tz().strftime("%H:%M:%S"),
+            "entry_time": now_tz().strftime("%H:%M:%S"),
             "live_ltp": True,  # entry print is live
         }
         self.positions.append(pos)
@@ -39,12 +39,11 @@ class PaperBroker:
     def close(self, pid, ltp=None, reason=""):
         for i, p in enumerate(self.positions):
             if p["id"] == pid:
-                from datetime import datetime as _dt
                 exit_px = ltp if ltp is not None else p["ltp"]
                 pnl = (p["entry"] - exit_px) * abs(p["qty"])
                 self.realized += pnl
                 shut = self.positions.pop(i) | {"exit": round(exit_px, 2),
-                                                "exit_time": _dt.now().strftime("%H:%M:%S"),
+                                                "exit_time": now_tz().strftime("%H:%M:%S"),
                                                 "realized": round(pnl, 2),
                                                 "exit_reason": reason}
                 return shut

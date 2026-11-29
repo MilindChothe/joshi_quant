@@ -3,11 +3,10 @@
 Run with:
     streamlit run streamlit_app.py
 """
-from datetime import datetime
 import streamlit as st
 
 from app import publish_ip
-from config import CRED_KEYS, STRATEGY_KEYS, ensure_env, get_config, save_config
+from config import CRED_KEYS, STRATEGY_KEYS, ensure_env, get_config, now_tz, save_config
 from engine import ENGINE
 
 
@@ -140,7 +139,7 @@ def render_live_dashboard():
     st.caption(
         f"LTP as of {snap.get('ltp_time', '-')}  |  "
         f"Telegram last: {snap.get('last_telegram', '-')} (auto every 15 min)  |  "
-        f"UI refreshed: {datetime.now().strftime('%H:%M:%S')}"
+        f"UI refreshed: {now_tz().strftime('%H:%M:%S')}"
     )
 
     st.subheader("Engine Logs")
@@ -181,6 +180,7 @@ def main():
 
             with col1:
                 edited["MODE"] = st.selectbox("MODE", ["paper", "live"], index=0 if cfg.get("MODE", "paper") == "paper" else 1)
+                edited["TIMEZONE"] = st.text_input("TIMEZONE", cfg.get("TIMEZONE", "Asia/Kolkata"))
                 edited["ENTRY_TIME"] = st.text_input("ENTRY_TIME", cfg.get("ENTRY_TIME", "09:16"))
                 edited["EXIT_TIME"] = st.text_input("EXIT_TIME", cfg.get("EXIT_TIME", "15:10"))
                 edited["TIMEFRAME"] = st.selectbox("TIMEFRAME", tf_opts, index=tf_opts.index(cur_tf))

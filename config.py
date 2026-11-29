@@ -1,6 +1,14 @@
 """Central config: loads .env, exposes dict + save back to .env."""
 import os
+from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv, set_key, dotenv_values
+
+try:
+    from zoneinfo import ZoneInfo
+except Exception:
+    ZoneInfo = None
+
+_IST_FALLBACK = timezone(timedelta(hours=5, minutes=30))
 
 ENV_PATH = os.path.join(os.path.dirname(__file__), ".env")
 
@@ -15,6 +23,7 @@ DEFAULTS = {
     "TELEGRAM_BOT_TOKEN": "",
     "TELEGRAM_CHAT_ID": "",
     "MODE": "paper",
+    "TIMEZONE": "Asia/Kolkata",
     "ENTRY_TIME": "09:16",
     "EXIT_TIME": "15:10",
     "TIMEFRAME": "5m",
@@ -35,7 +44,7 @@ DEFAULTS = {
 }
 
 STRATEGY_KEYS = [
-    "MODE", "ENTRY_TIME", "EXIT_TIME", "TIMEFRAME", "SMA_PERIOD", "SMA_THRESHOLD_PCT",
+    "MODE", "TIMEZONE", "ENTRY_TIME", "EXIT_TIME", "TIMEFRAME", "SMA_PERIOD", "SMA_THRESHOLD_PCT",
     "SHORT_PREMIUM_1", "SL_POINTS_1", "SHORT_PREMIUM_2", "SL_PCT_2",
     "LOTS", "NIFTY_LOT_QTY", "EXPIRY_WEEKDAY", "USE_NEXT_WEEKLY", "PRODUCT",
     "LTP_REFRESH_SEC", "CONSOLE_ONLY",
@@ -90,3 +99,23 @@ def as_int(v, d=0):
 
 def as_bool(v):
     return str(v).lower() in ("1", "true", "yes", "y")
+
+
+def get_tz(tz_name: str = ""):
+    name = (tz_name or os.environ.get("TIMEZONE") or DEFAULTS["TIMEZONE"]).strip()
+    if ZoneInfo is not None:
+        try:
+            return ZoneInfo(name)
+        except Exception:
+            pass
+    return _IST_FALLBACK
+
+
+def now_tz(tz_name: str = "") -> datetime:
+    """Current datetime in configured market timezone (default Asia/Kolkata / IST)."""
+    return datetime.now(get_tz(tz_name))
+
+
+def today_tz(tz_name: str = ""):
+    """Current date in configured market timezone (default Asia/Kolkata / IST)."""
+    return now_tz(tz_name).date()

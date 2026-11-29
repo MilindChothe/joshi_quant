@@ -1,10 +1,10 @@
 """Background trading engine: 20-SMA signal + paper/live order handling + 15-min telegram."""
 import threading
 import time
-from datetime import datetime, date
+from datetime import datetime
 import pandas as pd
 
-from config import get_config, as_float, as_int, as_bool
+from config import get_config, as_float, as_int, as_bool, now_tz, today_tz
 from strategy import sma_signal
 from expiry_utils import resolve_expiry
 from brokers import PaperBroker, KotakBroker
@@ -30,7 +30,7 @@ class Engine:
         self._last_cycle = ""
 
     def log(self, msg):
-        ts = datetime.now().strftime("%H:%M:%S")
+        ts = now_tz().strftime("%H:%M:%S")
         with self.lock:
             self.state["logs"] = (self.state["logs"] + [f"[{ts}] {msg}"])[-80:]
 
@@ -136,7 +136,7 @@ class Engine:
                 tg = (f"<b>Kotak Neo LOGIN OK</b>\n"
                       f"Mode: {cfg.get('MODE','paper').upper()}\n"
                       f"Available margin/cash: {avail}\n"
-                      f"{datetime.now().strftime('%d %b %H:%M:%S')}")
+                      f"{now_tz().strftime('%d %b %H:%M:%S')}")
                 res = send_telegram(cfg.get("TELEGRAM_BOT_TOKEN",""),
                                     cfg.get("TELEGRAM_CHAT_ID",""), tg)
                 self.log(f"Kotak login OK | funds fetched | telegram {'OK' if res.get('ok') else res.get('error','skipped')}")
@@ -189,7 +189,7 @@ class Engine:
             entry_t = datetime.strptime("09:16", "%H:%M").time()
             exit_t = datetime.strptime("15:10", "%H:%M").time()
             self.log("invalid ENTRY_TIME/EXIT_TIME in config - using 09:16/15:10")
-        now_t = datetime.now().time()
+        now_t = now_tz(cfg.get("TIMEZONE", "")).time()
         timeframe = str(cfg.get("TIMEFRAME", "5m") or "5m").strip()
         period = as_int(cfg.get("SMA_PERIOD", 20), 20)
         thr = as_float(cfg.get("SMA_THRESHOLD_PCT", 0.1), 0.1)
@@ -358,7 +358,7 @@ class Engine:
             self._last_ltp = time.time()
             if n:
                 with self.lock:
-                    self.state["ltp_time"] = datetime.now().strftime("%H:%M:%S")
+                    self.state["ltp_time"] = now_tz().strftime("%H:%M:%S")
                 self.log(f"LTP refresh: " + ", ".join(
                     f"{p['strike']}{p['opt']}={p['ltp']}" for p in self.paper.positions))
             return n > 0
@@ -430,9 +430,9 @@ class Engine:
         # Weekday math fallback only if chain unreachable.
         try:
             from option_chain import resolve_live_expiry
-            expiry = resolve_live_expiry(nxt) or resolve_expiry(date.today(), wd, nxt)
+            expiry = resolve_live_expiry(nxt) or resolve_expiry(today_tz(), wd, nxt)
         except Exception:
-            expiry = resolve_expiry(date.today(), wd, nxt)
+            expiry = resolve_expiry(today_tz(), wd, nxt)
         opt = "PE" if signal == "LONG" else "CE"  # long->sell PUT, short->sell CALL
         # LIVE-ONLY entries: strikes + premiums from NSE chain prints. No model.
         # If chain blocked or no strikes <= target, no entry this signal.
@@ -455,7 +455,7 @@ class Engine:
         p2 = self.paper.open_short(opt, k2, expiry, px2, spot, "LEG2")
         self._last_ltp = time.time()  # entry prints are fresh
         with self.lock:
-            self.state["ltp_time"] = datetime.now().strftime("%H:%M:%S")
+            self.state["ltp_time"] = now_tz().strftime("%H:%M:%S")
         self.log(f"{signal}: SHORT {opt} {k1}@{px1} / {k2}@{px2} "
                  f"(target <={prem1}/{prem2}) spot {spot:.0f} expiry {expiry} [LIVE-CHAIN]")
         with self.lock:
@@ -533,7 +533,7 @@ class Engine:
             res = send_telegram(cfg.get("TELEGRAM_BOT_TOKEN",""),
                                 cfg.get("TELEGRAM_CHAT_ID",""), txt)
             with self.lock:
-                self.state["last_telegram"] = datetime.now().strftime("%H:%M:%S") + (" OK" if res.get("ok") else f" ({res.get('error','fail')})")
+                self.state["last_telegram"] = now_tz().strftime("%H:%M:%S") + (" OK" if res.get("ok") else f" ({res.get('error','fail')})")
             if res.get("ok"):
                 self.log("telegram 15-min update sent")
 
