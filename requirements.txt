@@ -5,5 +5,6 @@ websockets>=14
 pyotp>=2.9
 requests>=2.31
 pandas>=2.0
+streamlit>=1.37
 # Kotak Neo official SDK (installs from GitHub)
 # git+https://github.com/Kotak-Neo/kotak-neo-api-v2.git@v2.0.2#egg=neo_api_client
