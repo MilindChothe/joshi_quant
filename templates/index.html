@@ -32,6 +32,7 @@ table{width:100%;font-size:13px;border-collapse:collapse}td,th{border-bottom:1px
 <div><label>Console only</label><select id="CONSOLE_ONLY"><option>False</option><option>True</option></select></div>
 <div><label>Entry time</label><input id="ENTRY_TIME" value="09:16"></div>
 <div><label>Exit time</label><input id="EXIT_TIME" value="15:10"></div>
+<div><label>Timeframe</label><select id="TIMEFRAME"><option>1m</option><option>2m</option><option selected>5m</option><option>15m</option><option>30m</option><option>1h</option><option>1d</option></select></div>
 <div><label>SMA period</label><input id="SMA_PERIOD" value="20"></div>
 <div><label>Threshold % (0.1)</label><input id="SMA_THRESHOLD_PCT" value="0.1"></div>
 <div><label>Product (MIS/NRML)</label><select id="PRODUCT"><option>MIS</option><option>NRML</option></select></div>
@@ -72,7 +73,7 @@ table{width:100%;font-size:13px;border-collapse:collapse}td,th{border-bottom:1px
 <div class="card"><h3>Logs</h3><pre id="logs"></pre></div>
 </div>
 <script>
-const F=["MODE","ENTRY_TIME","EXIT_TIME","SMA_PERIOD","SMA_THRESHOLD_PCT","PRODUCT","SHORT_PREMIUM_1","SL_POINTS_1","SHORT_PREMIUM_2","SL_PCT_2","LOTS","NIFTY_LOT_QTY","EXPIRY_WEEKDAY","USE_NEXT_WEEKLY","LTP_REFRESH_SEC","CONSOLE_ONLY","KOTAK_CONSUMER_KEY","KOTAK_CONSUMER_SECRET","KOTAK_MOBILE_NUMBER","KOTAK_UCC","KOTAK_MPIN","KOTAK_TOTP_SECRET","TELEGRAM_BOT_TOKEN","TELEGRAM_CHAT_ID"];
+const F=["MODE","ENTRY_TIME","EXIT_TIME","TIMEFRAME","SMA_PERIOD","SMA_THRESHOLD_PCT","PRODUCT","SHORT_PREMIUM_1","SL_POINTS_1","SHORT_PREMIUM_2","SL_PCT_2","LOTS","NIFTY_LOT_QTY","EXPIRY_WEEKDAY","USE_NEXT_WEEKLY","LTP_REFRESH_SEC","CONSOLE_ONLY","KOTAK_CONSUMER_KEY","KOTAK_CONSUMER_SECRET","KOTAK_MOBILE_NUMBER","KOTAK_UCC","KOTAK_MPIN","KOTAK_TOTP_SECRET","TELEGRAM_BOT_TOKEN","TELEGRAM_CHAT_ID"];
 async function refresh(){const r=await fetch('/api/status');const j=await r.json();
 document.getElementById('run').innerText=j.state.running?'RUNNING':'STOPPED';
 document.getElementById('mode').innerText=j.state.mode;

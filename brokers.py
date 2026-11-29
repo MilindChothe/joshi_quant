@@ -1,5 +1,6 @@
 """Paper broker (simulation) + Kotak Neo live broker with same interface."""
 import time
+import uuid
 from datetime import datetime
 
 
@@ -99,10 +100,23 @@ class KotakBroker:
                 totp_code = pyotp.TOTP(secret).now()
             if not totp_code:
                 raise RuntimeError("TOTP required: enter current authenticator code on web page.")
-            self.client = NeoAPI(environment=self.cfg.get("KOTAK_ENVIRONMENT", "prod"),
-                                 consumer_key=ck)
-            self.client.totp_login(mobile_number=mob, ucc=ucc, totp=totp_code)
-            self.client.totp_validate(mpin=mpin)
+            import httpx
+            transport = httpx.HTTPTransport(
+                local_address="0.0.0.0",
+                http2=True,
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+            )
+            self.client = NeoAPI(
+                environment=self.cfg.get("KOTAK_ENVIRONMENT", "prod"),
+                consumer_key=ck,
+                transport=transport,
+            )
+            r1 = self.client.totp_login(mobile_number=mob, ucc=ucc, totp=totp_code)
+            if not isinstance(r1, dict) or r1.get("stat") == "Not_Ok" or "error" in r1 or "Error" in r1 or not isinstance(r1.get("data"), dict):
+                raise RuntimeError(f"totp_login failed: {r1}")
+            r2 = self.client.totp_validate(mpin=mpin)
+            if not isinstance(r2, dict) or r2.get("stat") == "Not_Ok" or "error" in r2 or "Error" in r2 or not isinstance(r2.get("data"), dict):
+                raise RuntimeError(f"totp_validate failed: {r2}")
             self.logged_in = True
             return True, "Kotak login OK"
         except Exception as e:
@@ -114,43 +128,56 @@ class KotakBroker:
     def find_option_symbol(self, strike, opt, expiry_date):
         """Search scrip master for NIFTY option trading symbol. Returns string symbol or None."""
         try:
-            exp_fmt = expiry_date.strftime("%d%b%y").upper()
+            exp_fmt = expiry_date.strftime("%d%b%Y").upper()
             res = self.client.search_scrip(exchange_segment="nse_fo", symbol="NIFTY",
                                            expiry=exp_fmt, option_type="CE" if opt == "CE" else "PE",
                                            strike_price=str(strike))
-            data = res if isinstance(res, list) else res.get("data", res) if isinstance(res, dict) else []
-            if data:
-                row = data[0]
-                ts = row.get("trading_symbol") or row.get("pSymbol") or row.get("symbol") or row.get("tsym")
+            data = res if isinstance(res, list) else res.get("data", []) if isinstance(res, dict) else []
+            if isinstance(data, list) and data:
+                # search_scrip uses substring match on pSymbolName; prefer exact NIFTY match
+                exact = [r for r in data if str(r.get("pSymbolName", "")).strip().upper() == "NIFTY"]
+                row = (exact or data)[0]
+                ts = (row.get("pTrdSymbol") or row.get("trading_symbol")
+                      or row.get("symbol") or row.get("tsym") or row.get("pSymbol"))
                 if ts is not None:
                     ts = str(ts).strip()
                     # numeric value is an instrument token, not a real symbol string
-                    if not ts.isdigit():
+                    if ts and not ts.isdigit():
                         return ts
-                # fallback symbol string in Kotak Neo format
-                return f"NIFTY {exp_fmt} {strike}{opt}"
         except Exception:
             pass
         return None
 
+    @staticmethod
+    def _tick(px):
+        """Round price to valid NSE F&O 0.05 tick (>= 0.05)."""
+        return round(round(max(float(px), 0.05) / 0.05) * 0.05, 2)
+
+    @staticmethod
+    def _unique_tag(kind: str = "") -> str:
+        """Unique alphanumeric GuiOrdId (`ig`) per order so Kotak OMS doesn't reject duplicates."""
+        return f"20SMA{kind}{uuid.uuid4().hex[:10].upper()}"
+
     def place_short(self, trading_symbol, qty, product="MIS", limit_price=None):
-        """Limit sell (Kotak blocks MKT on stock options). limit defaults to 0 (rejected) - always pass LTP."""
+        """Limit sell (Kotak blocks MKT on stock options). limit defaults to 0.05 if unset."""
+        px = self._tick(limit_price or 0.05)
         return self.client.place_order(
-            exchange_segment="nse_fo", product=product, price=str(limit_price or 0),
+            exchange_segment="nse_fo", product=product, price=str(px),
             order_type="L", quantity=str(abs(qty)), validity="DAY",
             trading_symbol=trading_symbol, transaction_type="S",
-            amo="NO", disclosed_quantity="0", market_protection="0", pf="N",
-            trigger_price="0", tag="20SMA",
+            amo="NO", disclosed_quantity="0",
+            trigger_price="0", tag=self._unique_tag("S"),
         )
 
     def place_cover(self, trading_symbol, qty, product="MIS", limit_price=None):
         """Limit buy to cover. Buffer handled by caller."""
+        px = self._tick(limit_price or 0.05)
         return self.client.place_order(
-            exchange_segment="nse_fo", product=product, price=str(limit_price or 0),
+            exchange_segment="nse_fo", product=product, price=str(px),
             order_type="L", quantity=str(abs(qty)), validity="DAY",
             trading_symbol=trading_symbol, transaction_type="B",
-            amo="NO", disclosed_quantity="0", market_protection="0", pf="N",
-            trigger_price="0", tag="20SMA-EXIT",
+            amo="NO", disclosed_quantity="0",
+            trigger_price="0", tag=self._unique_tag("X"),
         )
 
     def place_sl_for_short(self, trading_symbol, qty, entry_px, product="MIS",
@@ -164,19 +191,20 @@ class KotakBroker:
             trigger = entry * (1 + float(sl_pct) / 100.0)
         else:
             raise ValueError("sl_points or sl_pct required")
-        trigger = round(trigger, 1)
-        limit = round(trigger * 1.02 + 0.5, 1)  # buffer so SL-L doesn't miss in spike
+        trigger = self._tick(trigger)
+        limit = self._tick(trigger * 1.02 + 0.5)  # buffer so SL-L doesn't miss in spike
         res = self.client.place_order(
             exchange_segment="nse_fo", product=product, price=str(limit),
             order_type="SL", quantity=str(abs(qty)), validity="DAY",
             trading_symbol=trading_symbol, transaction_type="B",
-            amo="NO", disclosed_quantity="0", market_protection="0", pf="N",
-            trigger_price=str(trigger), tag="20SMA-SL",
+            amo="NO", disclosed_quantity="0",
+            trigger_price=str(trigger), tag=self._unique_tag("SL"),
         )
         try:
-            oid = res.get("orderId") if isinstance(res, dict) else None
-            if oid:
-                self.sl_orders[trading_symbol] = oid
+            if isinstance(res, dict) and res.get("stat") != "Not_Ok":
+                oid = res.get("nOrdNo") or res.get("orderId") or res.get("order_id")
+                if oid:
+                    self.sl_orders[trading_symbol] = str(oid)
         except Exception:
             pass
         return {"trigger": trigger, "limit": limit, "resp": res}

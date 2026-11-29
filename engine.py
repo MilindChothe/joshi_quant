@@ -45,15 +45,40 @@ class Engine:
                 self.state["closed"] = ([it] + self.state.get("closed", []))[:50]
 
     # ---------- data ----------
-    def fetch_spot_df(self):
-        """NIFTY 5-min closes via yfinance (^NSEI). Returns (None, None) when down -
+    @staticmethod
+    def _resolve_tf_period(timeframe: str = "5m", min_candles: int = 20):
+        """Normalize TIMEFRAME (e.g. '5m', '5min', '15m', '1h') and choose a yfinance period
+        large enough to hold at least min_candles bars."""
+        raw = str(timeframe or "5m").strip().lower()
+        if raw.endswith("min"):
+            raw = raw[:-3] + "m"
+        elif raw.isdigit():
+            raw = raw + "m"
+        aliases = {"60m": "1h", "1hour": "1h", "1hr": "1h", "d": "1d", "day": "1d"}
+        iv = aliases.get(raw, raw)
+        valid = {"1m", "2m", "5m", "15m", "30m", "60m", "90m", "1h", "1d"}
+        if iv not in valid:
+            iv = "5m"
+        if iv == "1m":
+            period = "5d"
+        elif iv in ("2m", "5m", "15m"):
+            period = "5d" if min_candles <= 100 else "1mo"
+        elif iv in ("30m", "60m", "90m", "1h"):
+            period = "1mo"
+        else:
+            period = "6mo"
+        return iv, period
+
+    def fetch_spot_df(self, timeframe: str = "5m", min_candles: int = 20):
+        """NIFTY closes via yfinance (^NSEI) on configured timeframe. Returns (None, None) when down -
         caller must skip the cycle. NEVER fabricate candles: fake spot would trade real money."""
         try:
             import yfinance as yf
-            df = yf.download("^NSEI", period="2d", interval="5m",
+            iv, yf_period = self._resolve_tf_period(timeframe, min_candles)
+            df = yf.download("^NSEI", period=yf_period, interval=iv,
                              progress=False, auto_adjust=True)
-            if df is None or len(df) < 25:
-                raise RuntimeError("not enough candles")
+            if df is None or len(df) < max(int(min_candles), 5):
+                raise RuntimeError(f"not enough {iv} candles ({0 if df is None else len(df)}<{min_candles})")
             closes = df["Close"]
             if hasattr(closes, "iloc") and getattr(closes, "ndim", 1) == 2:
                 closes = closes.iloc[:, 0]
@@ -73,6 +98,7 @@ class Engine:
         self.state["positions"] = []
         self._last_ltp = 0.0
         self._last_tg = 0.0  # heartbeat immediately on start
+        self.auto_login_if_live(cfg)
         if not self.running:
             self.running = True
             self.state["running"] = True
@@ -97,11 +123,15 @@ class Engine:
         self.log(f"Kotak login: {msg}")
         if ok:
             try:
-                limits = self.kotak.client.limits(segment="ALL", exchange="ALL", product="ALL")
+                limits = self.kotak.client.limits()
                 self.state["funds"] = limits if isinstance(limits, dict) else {"raw": str(limits)}
-                avail = (limits.get("availableMargin") if isinstance(limits, dict) else None) or \
-                        (limits.get("cash") if isinstance(limits, dict) else None) or \
-                        str(limits)[:120]
+                avail = (
+                    (limits.get("Net") if isinstance(limits, dict) else None)
+                    or (limits.get("availableMargin") if isinstance(limits, dict) else None)
+                    or (limits.get("MarginAvailable") if isinstance(limits, dict) else None)
+                    or (limits.get("cash") if isinstance(limits, dict) else None)
+                    or str(limits)[:120]
+                )
                 self.state["funds_summary"] = str(avail)
                 tg = (f"<b>Kotak Neo LOGIN OK</b>\n"
                       f"Mode: {cfg.get('MODE','paper').upper()}\n"
@@ -116,6 +146,27 @@ class Engine:
             self.log(f"Kotak login FAILED: {msg}")
         return ok, msg
 
+    def auto_login_if_live(self, cfg=None):
+        """Auto-login to Kotak Neo when MODE=live and .env credentials + TOTP secret are present."""
+        cfg = cfg or get_config()
+        if str(cfg.get("MODE", "paper")).strip().lower() != "live":
+            return False, "not live mode"
+        if self.kotak and self.kotak.logged_in:
+            return True, "already logged in"
+        req = (
+            "KOTAK_CONSUMER_KEY",
+            "KOTAK_MOBILE_NUMBER",
+            "KOTAK_UCC",
+            "KOTAK_MPIN",
+            "KOTAK_TOTP_SECRET",
+        )
+        missing = [k for k in req if not str(cfg.get(k, "")).strip()]
+        if missing:
+            msg = f"auto-login skipped (missing {', '.join(missing)} in .env)"
+            self.log(msg)
+            return False, msg
+        return self.kotak_login()
+
     # ---------- main loop ----------
     def _loop(self):
         while self.running:
@@ -129,6 +180,8 @@ class Engine:
     def _cycle(self):
         cfg = get_config()
         mode = str(cfg.get("MODE", "paper")).lower()
+        with self.lock:
+            self.state["mode"] = mode
         try:
             entry_t = datetime.strptime(cfg.get("ENTRY_TIME", "09:16"), "%H:%M").time()
             exit_t = datetime.strptime(cfg.get("EXIT_TIME", "15:10"), "%H:%M").time()
@@ -137,10 +190,11 @@ class Engine:
             exit_t = datetime.strptime("15:10", "%H:%M").time()
             self.log("invalid ENTRY_TIME/EXIT_TIME in config - using 09:16/15:10")
         now_t = datetime.now().time()
+        timeframe = str(cfg.get("TIMEFRAME", "5m") or "5m").strip()
         period = as_int(cfg.get("SMA_PERIOD", 20), 20)
         thr = as_float(cfg.get("SMA_THRESHOLD_PCT", 0.1), 0.1)
 
-        df, spot = self.fetch_spot_df()
+        df, spot = self.fetch_spot_df(timeframe=timeframe, min_candles=period)
         if df is None:
             with self.lock:
                 self.state["note"] = "spot feed down, waiting"
@@ -152,6 +206,7 @@ class Engine:
             self.state["spot"] = spot
             self.state["sma"] = round(sma, 2)
             self.state["mode"] = mode
+            self.state["timeframe"] = timeframe
 
         # resolve signal (HOLD keeps previous)
         if raw != "HOLD":
@@ -272,7 +327,7 @@ class Engine:
             self.state["positions"] = [dict(p) for p in self.paper.positions]
             self.state["realized"] = self.paper.realized
             self.state["day_pnl"] = self.paper.update_mtm(spot)
-            self.state["note"] = f"in session, SMA {sma:.1f}"
+            self.state["note"] = f"in session, {timeframe} SMA {sma:.1f}"
         self._maybe_telegram(cfg)
 
     def _refresh_live_ltps(self, max_age_s=None):
@@ -355,11 +410,13 @@ class Engine:
     def _extract_order_id(self, res):
         if not isinstance(res, dict):
             return None
-        for key in ("orderId", "order_id", "orderid", "data"):
+        if res.get("stat") == "Not_Ok" or any(k in res for k in ("Error", "Error Message", "error")):
+            return None
+        for key in ("nOrdNo", "orderId", "order_id", "orderid", "data"):
             v = res.get(key)
             if v:
                 if isinstance(v, dict):
-                    return v.get("orderId") or v.get("order_id") or str(v)
+                    return v.get("nOrdNo") or v.get("orderId") or v.get("order_id") or str(v)
                 return str(v)
         return None
 

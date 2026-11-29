@@ -135,8 +135,12 @@ def run_test_order(cfg, totp_code: str = ""):
         sys.exit(1)
 
     try:
-        limits = kb.client.limits(segment="ALL", exchange="ALL", product="ALL")
-        avail = (limits.get("availableMargin") if isinstance(limits, dict) else None) or str(limits)[:120]
+        limits = kb.client.limits()
+        avail = (
+            (limits.get("Net") if isinstance(limits, dict) else None)
+            or (limits.get("availableMargin") if isinstance(limits, dict) else None)
+            or str(limits)[:120]
+        )
         print(f"Available margin/cash: {avail}")
     except Exception as e:
         print(f"funds fetch skipped: {e}")
@@ -206,11 +210,26 @@ if __name__ == "__main__":
         run_test_order(cfg, totp)
         sys.exit(0)
 
+    if "--login" in sys.argv:
+        totp = sys.argv[2] if len(sys.argv) > 2 else ""
+        ok, msg = ENGINE.kotak_login(totp)
+        print(f"Kotak login: {'OK' if ok else 'FAILED'} - {msg}")
+        if ok:
+            print(f"Funds: {ENGINE.state.get('funds_summary','-')}")
+        sys.exit(0)
+
+    if str(cfg.get("MODE", "paper")).strip().lower() == "live":
+        ok, msg = ENGINE.auto_login_if_live(cfg)
+        print(f"Kotak auto-login: {'OK' if ok else 'FAILED'} - {msg}")
+        if ok:
+            print(f"Funds: {ENGINE.state.get('funds_summary', '-')}")
+
     if as_bool(cfg.get("CONSOLE_ONLY", False)):
         print("20-SMA console-only mode (Ctrl+C to stop)")
         if not ENGINE.running:
             ENGINE.start(cfg)
         try:
+            _last_log_len = 0
             while True:
                 st = ENGINE.state
                 summ = {
@@ -224,6 +243,12 @@ if __name__ == "__main__":
                       f"unrealised={summ['unrealised']:.1f} realised={summ['realised']:.1f} net={summ['net']:.1f} "
                       f"legs={len(st['positions'])} "
                       f"telegram={st['last_telegram']}")
+                # print recent engine logs so live-order failures are visible
+                logs = st.get("logs", [])
+                if len(logs) > _last_log_len:
+                    for l in logs[_last_log_len:]:
+                        print(f"   ENGINE: {l}")
+                    _last_log_len = len(logs)
                 for p in st.get("positions", []):
                     print(f"   {p['symbol']} entry={p['entry']} ltp={p.get('ltp','-')} "
                           f"pnl={p.get('pnl',0):.1f} tag={p.get('tag','')} "
@@ -231,7 +256,8 @@ if __name__ == "__main__":
                 time.sleep(5)
         except KeyboardInterrupt:
             ENGINE.stop()
-            if as_bool(cfg.get("MODE", "paper")) == "live" and ENGINE.kotak and ENGINE.kotak.logged_in and ENGINE.paper.positions:
+            live_mode = str(get_config().get("MODE", cfg.get("MODE", "paper"))).strip().lower() == "live"
+            if live_mode and ENGINE.kotak and ENGINE.kotak.logged_in and ENGINE.paper.positions:
                 print("\nCtrl+C: square-off live positions before exit...")
                 shut = ENGINE.paper.close_all()
                 for s in shut:
