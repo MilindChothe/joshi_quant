@@ -135,7 +135,11 @@ class Engine:
                 "error": "No NIFTY candle data available",
             }
 
-        ind = add_sma(df, period=period, threshold_pct=thr)
+        ind = df.copy()
+        ind["sma"] = ind["close"].rolling(period).mean()
+        band = ind["sma"] * float(thr) / 100.0
+        ind["upper"] = ind["sma"] + band
+        ind["lower"] = ind["sma"] - band
         ind["_date"] = pd.to_datetime(ind["time"]).dt.date
         today_d = today_tz(tz_name)
 

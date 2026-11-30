@@ -211,7 +211,11 @@ def render_live_dashboard():
     if not hasattr(ENGINE, "get_chart_data"):
         if not getattr(ENGINE, "running", False):
             import importlib
+            import config as _cfg_mod
+            import strategy as _strategy_mod
             import engine as _engine_mod
+            importlib.reload(_cfg_mod)
+            importlib.reload(_strategy_mod)
             importlib.reload(_engine_mod)
             st.cache_resource.clear()
             st.rerun()
