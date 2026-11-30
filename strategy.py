@@ -20,7 +20,10 @@ def sma_signal(df: pd.DataFrame, period: int = 20, threshold_pct: float = 0.1) -
     return "HOLD"
 
 
-def add_sma(df: pd.DataFrame, period: int = 20) -> pd.DataFrame:
+def add_sma(df: pd.DataFrame, period: int = 20, threshold_pct: float = 0.1) -> pd.DataFrame:
     out = df.copy()
     out["sma"] = out["close"].rolling(period).mean()
+    band = out["sma"] * float(threshold_pct) / 100.0
+    out["upper"] = out["sma"] + band
+    out["lower"] = out["sma"] - band
     return out

@@ -66,6 +66,11 @@ def status():
     return jsonify({"cfg": get_config(), "state": st, "summary": summary})
 
 
+@app.route("/api/chart")
+def chart():
+    return jsonify(ENGINE.get_chart_data(get_config()))
+
+
 @app.route("/api/save", methods=["POST"])
 def save():
     data = request.get_json(force=True) or {}

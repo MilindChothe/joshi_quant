@@ -223,6 +223,11 @@
       </div>
     </div>
     <div class="card">
+      <h3 id="chartTitle">NIFTY 50 Index Chart</h3>
+      <canvas id="niftyChart" style="width:100%;height:320px;display:block"></canvas>
+      <div class="small" id="chartNote">-</div>
+    </div>
+    <div class="card">
       <h3>Today's positions (open + closed)</h3>
       <table>
         <thead>
@@ -277,7 +282,111 @@
     async function post(u, b) { await fetch(u, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b || {}) }); refresh(); }
     async function save() { const o = {}; F.filter(k => k !== 'totp').forEach(k => o[k] = document.getElementById(k).value); await post('/api/save', o); alert('saved to .env'); }
     async function kotakLogin() { const o = { totp: document.getElementById('totp').value };["KOTAK_CONSUMER_KEY", "KOTAK_CONSUMER_SECRET", "KOTAK_MOBILE_NUMBER", "KOTAK_UCC", "KOTAK_MPIN", "KOTAK_TOTP_SECRET"].forEach(k => o[k] = document.getElementById(k).value); const r = await fetch('/api/kotak_login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(o) }); alert((await r.json()).msg || 'done'); refresh(); }
-    refresh(); setInterval(refresh, 1000);
+    let _lastChartAt = 0;
+    function drawNiftyChart(d) {
+      const title = document.getElementById('chartTitle');
+      const note = document.getElementById('chartNote');
+      const cv = document.getElementById('niftyChart');
+      if (!cv || !d) return;
+      const sessLbl = d.is_today ? 'Today' : `Latest (${d.session_date || '-'})`;
+      title.innerText = `NIFTY 50 (${d.timeframe || '5m'}) · SMA(${d.sma_period || 20}) ± ${d.threshold_pct ?? 0.1}% · ${sessLbl}`;
+      const candles = d.candles || [];
+      const trades = d.trades || [];
+      if (!candles.length) {
+        note.innerText = d.error || 'Waiting for candle data...';
+        return;
+      }
+      note.innerText = `Candles: ${candles.length} | Trades plotted: ${trades.length} | Orange=SMA, Blue=±${d.threshold_pct}% band`;
+      const dpr = window.devicePixelRatio || 1;
+      const w = cv.clientWidth || 900, h = 320;
+      cv.width = w * dpr; cv.height = h * dpr;
+      const ctx = cv.getContext('2d');
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, w, h);
+
+      const padL = 10, padR = 62, padT = 18, padB = 26;
+      const cw = w - padL - padR, ch = h - padT - padB;
+      let yMin = Infinity, yMax = -Infinity;
+      candles.forEach(c => {
+        yMin = Math.min(yMin, c.low, c.lower ?? c.low);
+        yMax = Math.max(yMax, c.high, c.upper ?? c.high);
+      });
+      trades.forEach(t => { yMin = Math.min(yMin, t.y); yMax = Math.max(yMax, t.y); });
+      const yPad = Math.max((yMax - yMin) * 0.08, 10);
+      yMin -= yPad; yMax += yPad;
+      const xOf = i => padL + ((i + 0.5) / candles.length) * cw;
+      const yOf = v => padT + ((yMax - v) / (yMax - yMin)) * ch;
+
+      ctx.strokeStyle = '#24304a'; ctx.lineWidth = 1; ctx.fillStyle = '#9fb0c9'; ctx.font = '11px Arial';
+      for (let g = 0; g <= 4; g++) {
+        const val = yMin + (g / 4) * (yMax - yMin);
+        const yy = yOf(val);
+        ctx.beginPath(); ctx.moveTo(padL, yy); ctx.lineTo(w - padR, yy); ctx.stroke();
+        ctx.fillText(val.toFixed(0), w - padR + 6, yy + 4);
+      }
+
+      // Shaded threshold band
+      const smaPts = candles.map((c, i) => ({ i, c })).filter(o => o.c.sma !== null);
+      if (smaPts.length > 1) {
+        ctx.fillStyle = 'rgba(59,130,246,0.10)';
+        ctx.beginPath();
+        smaPts.forEach((o, idx) => idx ? ctx.lineTo(xOf(o.i), yOf(o.c.upper)) : ctx.moveTo(xOf(o.i), yOf(o.c.upper)));
+        for (let idx = smaPts.length - 1; idx >= 0; idx--) ctx.lineTo(xOf(smaPts[idx].i), yOf(smaPts[idx].c.lower));
+        ctx.closePath(); ctx.fill();
+        const drawLine = (key, col, lw) => {
+          ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.beginPath();
+          smaPts.forEach((o, idx) => idx ? ctx.lineTo(xOf(o.i), yOf(o.c[key])) : ctx.moveTo(xOf(o.i), yOf(o.c[key])));
+          ctx.stroke();
+        };
+        drawLine('upper', '#3b82f6', 1.2);
+        drawLine('lower', '#3b82f6', 1.2);
+        drawLine('sma', '#f59e0b', 1.8);
+      }
+
+      // Candles
+      const bw = Math.max(2, Math.min(10, (cw / candles.length) * 0.65));
+      candles.forEach((c, i) => {
+        const x = xOf(i), col = c.close >= c.open ? '#16a34a' : '#dc2626';
+        ctx.strokeStyle = col; ctx.fillStyle = col; ctx.lineWidth = 1.2;
+        ctx.beginPath(); ctx.moveTo(x, yOf(c.high)); ctx.lineTo(x, yOf(c.low)); ctx.stroke();
+        const y1 = yOf(c.open), y2 = yOf(c.close);
+        ctx.fillRect(x - bw / 2, Math.min(y1, y2), bw, Math.max(1.5, Math.abs(y2 - y1)));
+      });
+
+      // X-axis labels
+      ctx.fillStyle = '#9fb0c9'; ctx.font = '10px Arial';
+      const step = Math.max(1, Math.floor(candles.length / 8));
+      for (let i = 0; i < candles.length; i += step) {
+        ctx.fillText(candles[i].hhmm || candles[i].time, Math.max(0, xOf(i) - 14), h - 6);
+      }
+
+      // Trade markers
+      const idxByTime = {};
+      candles.forEach((c, i) => idxByTime[c.time] = i);
+      trades.forEach(t => {
+        const i = idxByTime[t.time];
+        if (i === undefined) return;
+        const x = xOf(i), y = yOf(t.y);
+        const up = t.shape === 'triangle-up';
+        ctx.fillStyle = t.color || '#22c55e';
+        ctx.beginPath();
+        if (up) { ctx.moveTo(x, y - 6); ctx.lineTo(x - 5, y + 4); ctx.lineTo(x + 5, y + 4); }
+        else { ctx.moveTo(x, y + 6); ctx.lineTo(x - 5, y - 4); ctx.lineTo(x + 5, y - 4); }
+        ctx.closePath(); ctx.fill();
+        ctx.font = 'bold 10px Arial';
+        ctx.fillText(t.label, Math.min(w - padR - 110, Math.max(padL, x - 35)), t.above ? y - 9 : y + 15);
+      });
+    }
+    async function refreshChart(force) {
+      const now = Date.now();
+      if (!force && now - _lastChartAt < 15000) return;
+      _lastChartAt = now;
+      try {
+        const r = await fetch('/api/chart');
+        drawNiftyChart(await r.json());
+      } catch (e) {}
+    }
+    refresh(); refreshChart(true); setInterval(refresh, 1000); setInterval(() => refreshChart(false), 15000);
   </script>
 </body>
 

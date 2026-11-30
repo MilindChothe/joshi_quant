@@ -3,6 +3,8 @@
 Run with:
     streamlit run streamlit_app.py
 """
+import altair as alt
+import pandas as pd
 import streamlit as st
 
 from app import publish_ip
@@ -65,6 +67,112 @@ def _square_off():
     ENGINE.log(f"manual square-off {n} legs")
 
 
+def build_nifty_chart(chart_data: dict):
+    """Build an Altair candlestick + SMA + threshold-band + entry/exit marker chart."""
+    candles = chart_data.get("candles") or []
+    if not candles:
+        return None
+    cdf = pd.DataFrame(candles)
+    cdf["color"] = cdf.apply(lambda r: "#16a34a" if r["close"] >= r["open"] else "#dc2626", axis=1)
+
+    trades = chart_data.get("trades") or []
+    y_vals = list(cdf["high"]) + list(cdf["low"])
+    for col in ("upper", "lower"):
+        y_vals.extend([v for v in cdf[col].dropna()])
+    if trades:
+        y_vals.extend([t["y"] for t in trades])
+    y_min_raw, y_max_raw = min(y_vals), max(y_vals)
+    pad = max((y_max_raw - y_min_raw) * 0.08, 10.0)
+    y_domain = [round(y_min_raw - pad, 2), round(y_max_raw + pad, 2)]
+
+    x_enc = alt.X(
+        "time:N",
+        sort=None,
+        axis=alt.Axis(title=None, labelAngle=-40, labelOverlap=True),
+    )
+    y_scale = alt.Scale(domain=y_domain, zero=False)
+    bar_w = max(3, min(12, int(650 / max(len(cdf), 1))))
+
+    wick = alt.Chart(cdf).mark_rule(strokeWidth=1.2).encode(
+        x=x_enc,
+        y=alt.Y("low:Q", scale=y_scale, title="NIFTY 50"),
+        y2="high:Q",
+        color=alt.Color("color:N", scale=None, legend=None),
+    )
+    body = alt.Chart(cdf).mark_bar(size=bar_w).encode(
+        x=x_enc,
+        y=alt.Y("open:Q", scale=y_scale),
+        y2="close:Q",
+        color=alt.Color("color:N", scale=None, legend=None),
+        tooltip=[
+            alt.Tooltip("time:N", title="Time"),
+            alt.Tooltip("open:Q", title="Open", format=".2f"),
+            alt.Tooltip("high:Q", title="High", format=".2f"),
+            alt.Tooltip("low:Q", title="Low", format=".2f"),
+            alt.Tooltip("close:Q", title="Close", format=".2f"),
+            alt.Tooltip("sma:Q", title="SMA", format=".2f"),
+            alt.Tooltip("upper:Q", title="Upper Band", format=".2f"),
+            alt.Tooltip("lower:Q", title="Lower Band", format=".2f"),
+        ],
+    )
+    layers = [wick, body]
+
+    sdf = cdf.dropna(subset=["sma", "upper", "lower"])
+    if len(sdf) > 0:
+        band_area = alt.Chart(sdf).mark_area(opacity=0.08, color="#3b82f6").encode(
+            x=x_enc,
+            y=alt.Y("lower:Q", scale=y_scale),
+            y2="upper:Q",
+        )
+        upper_line = alt.Chart(sdf).mark_line(color="#3b82f6", strokeWidth=1.2).encode(
+            x=x_enc,
+            y=alt.Y("upper:Q", scale=y_scale),
+        )
+        lower_line = alt.Chart(sdf).mark_line(color="#3b82f6", strokeWidth=1.2).encode(
+            x=x_enc,
+            y=alt.Y("lower:Q", scale=y_scale),
+        )
+        sma_line = alt.Chart(sdf).mark_line(color="#f59e0b", strokeWidth=2.0).encode(
+            x=x_enc,
+            y=alt.Y("sma:Q", scale=y_scale),
+        )
+        layers = [band_area, upper_line, lower_line, sma_line] + layers
+
+    if trades:
+        tdf = pd.DataFrame(trades)
+        pts = alt.Chart(tdf).mark_point(filled=True, size=150, opacity=1.0).encode(
+            x=x_enc,
+            y=alt.Y("y:Q", scale=y_scale),
+            shape=alt.Shape("shape:N", scale=None, legend=None),
+            color=alt.Color("color:N", scale=None, legend=None),
+            tooltip=[
+                alt.Tooltip("kind:N", title="Action"),
+                alt.Tooltip("symbol:N", title="Contract"),
+                alt.Tooltip("price:Q", title="Option Price", format=".2f"),
+                alt.Tooltip("hhmm:N", title="Time"),
+                alt.Tooltip("reason:N", title="Reason"),
+                alt.Tooltip("pnl:Q", title="P/L", format=".2f"),
+            ],
+        )
+        layers.append(pts)
+        for is_above, dy in ((True, -12), (False, 14)):
+            sub = tdf[tdf["above"] == is_above]
+            if len(sub) > 0:
+                txt = alt.Chart(sub).mark_text(
+                    fontSize=10,
+                    fontWeight="bold",
+                    dy=dy,
+                ).encode(
+                    x=x_enc,
+                    y=alt.Y("y:Q", scale=y_scale),
+                    text="label:N",
+                    color=alt.Color("color:N", scale=None, legend=None),
+                )
+                layers.append(txt)
+
+    return alt.layer(*layers).properties(height=380).interactive(bind_y=False)
+
+
 def _live_decorator(fn):
     if hasattr(st, "fragment"):
         return st.fragment(run_every=2)(fn)
@@ -99,6 +207,18 @@ def render_live_dashboard():
     p2.metric("Unrealised P/L", f"{summary['unrealised']:+.2f}")
     p3.metric("Realised P/L", f"{summary['realised']:+.2f}")
     p4.metric("Net traded value", f"{summary['traded_value']:.2f}")
+
+    chart_data = ENGINE.get_chart_data(get_config())
+    sess_lbl = "Today" if chart_data.get("is_today") else f"Latest session ({chart_data.get('session_date')})"
+    st.subheader(
+        f"NIFTY 50 Index ({chart_data.get('timeframe')}) · "
+        f"SMA({chart_data.get('sma_period')}) ± {chart_data.get('threshold_pct')}% · {sess_lbl}"
+    )
+    chart_obj = build_nifty_chart(chart_data)
+    if chart_obj is not None:
+        st.altair_chart(chart_obj, use_container_width=True)
+    else:
+        st.info(chart_data.get("error") or "Waiting for NIFTY chart data...")
 
     st.subheader("Today's Positions (Open + Closed)")
     rows = []

@@ -20,6 +20,7 @@ class PaperBroker:
             "id": pid, "symbol": f"NIFTY {expiry} {strike}{opt}",
             "opt": opt, "strike": strike, "expiry": str(expiry),
             "side": "SHORT", "qty": qty, "entry": float(premium),
+            "entry_spot": round(float(spot), 2) if spot is not None else None,
             "ltp": float(premium), "pnl": 0.0, "tag": tag,
             "time": now_tz().strftime("%H:%M:%S"),
             "entry_time": now_tz().strftime("%H:%M:%S"),

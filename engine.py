@@ -4,8 +4,8 @@ import time
 from datetime import datetime
 import pandas as pd
 
-from config import get_config, as_float, as_int, as_bool, now_tz, today_tz
-from strategy import sma_signal
+from config import get_config, as_float, as_int, as_bool, now_tz, today_tz, get_tz
+from strategy import sma_signal, add_sma
 from expiry_utils import resolve_expiry
 from brokers import PaperBroker, KotakBroker
 from telegram_utils import send_telegram, positions_text
@@ -28,6 +28,7 @@ class Engine:
         self.kotak = None
         self._last_tg = 0.0
         self._last_cycle = ""
+        self._ohlc_cache = None  # (key, timestamp, df)
 
     def log(self, msg):
         ts = now_tz().strftime("%H:%M:%S")
@@ -69,8 +70,15 @@ class Engine:
             period = "6mo"
         return iv, period
 
-    def fetch_spot_df(self, timeframe: str = "5m", min_candles: int = 20):
-        """NIFTY closes via yfinance (^NSEI) on configured timeframe. Returns (None, None) when down -
+    @staticmethod
+    def _col_1d(df, col_name: str):
+        s = df[col_name]
+        if hasattr(s, "iloc") and getattr(s, "ndim", 1) == 2:
+            s = s.iloc[:, 0]
+        return [float(x) for x in s.values]
+
+    def fetch_spot_df(self, timeframe: str = "5m", min_candles: int = 20, tz_name: str = ""):
+        """NIFTY OHLCV via yfinance (^NSEI) on configured timeframe. Returns (None, None) when down -
         caller must skip the cycle. NEVER fabricate candles: fake spot would trade real money."""
         try:
             import yfinance as yf
@@ -79,15 +87,166 @@ class Engine:
                              progress=False, auto_adjust=True)
             if df is None or len(df) < max(int(min_candles), 5):
                 raise RuntimeError(f"not enough {iv} candles ({0 if df is None else len(df)}<{min_candles})")
-            closes = df["Close"]
-            if hasattr(closes, "iloc") and getattr(closes, "ndim", 1) == 2:
-                closes = closes.iloc[:, 0]
-            out = pd.DataFrame({"close": [float(x) for x in closes.values]})
+
+            idx = pd.to_datetime(df.index)
+            tz = get_tz(tz_name)
+            if idx.tz is None:
+                # Daily bars or naive index: localize directly to market timezone
+                idx = idx.tz_localize(tz)
+            else:
+                idx = idx.tz_convert(tz)
+
+            out = pd.DataFrame({
+                "time": idx,
+                "open": self._col_1d(df, "Open"),
+                "high": self._col_1d(df, "High"),
+                "low": self._col_1d(df, "Low"),
+                "close": self._col_1d(df, "Close"),
+            }).dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
+            if len(out) < max(int(min_candles), 5):
+                raise RuntimeError(f"not enough valid {iv} candles ({len(out)}<{min_candles})")
             spot = float(out["close"].iloc[-1])
+            self._ohlc_cache = ((iv, yf_period, str(tz)), time.time(), out)
             return out, spot
         except Exception as e:
             self.log(f"spot feed down, cycle skipped: {e}")
             return None, None
+
+    def get_chart_data(self, cfg=None):
+        """Return today's (or latest session's) OHLC + SMA/bands + open/closed trade markers."""
+        cfg = cfg or get_config()
+        timeframe = str(cfg.get("TIMEFRAME", "5m") or "5m").strip()
+        period = as_int(cfg.get("SMA_PERIOD", 20), 20)
+        thr = as_float(cfg.get("SMA_THRESHOLD_PCT", 0.1), 0.1)
+        tz_name = str(cfg.get("TIMEZONE", "Asia/Kolkata") or "Asia/Kolkata").strip()
+        iv, yf_period = self._resolve_tf_period(timeframe, period)
+        cache_key = (iv, yf_period, str(get_tz(tz_name)))
+
+        df = None
+        if self._ohlc_cache and self._ohlc_cache[0] == cache_key and (time.time() - self._ohlc_cache[1] < 30):
+            df = self._ohlc_cache[2]
+        if df is None:
+            df, _ = self.fetch_spot_df(timeframe=timeframe, min_candles=period, tz_name=tz_name)
+        if df is None or len(df) == 0:
+            return {
+                "candles": [], "trades": [], "timeframe": iv,
+                "sma_period": period, "threshold_pct": thr,
+                "session_date": str(today_tz(tz_name)), "is_today": True,
+                "error": "No NIFTY candle data available",
+            }
+
+        ind = add_sma(df, period=period, threshold_pct=thr)
+        ind["_date"] = pd.to_datetime(ind["time"]).dt.date
+        today_d = today_tz(tz_name)
+
+        if iv == "1d":
+            sess = ind.tail(60).copy()
+            session_date = str(sess["_date"].iloc[-1])
+            is_today = (sess["_date"].iloc[-1] == today_d)
+        else:
+            today_df = ind[ind["_date"] == today_d]
+            if len(today_df) > 0:
+                sess = today_df.copy()
+                session_date = str(today_d)
+                is_today = True
+            else:
+                latest_d = ind["_date"].iloc[-1]
+                sess = ind[ind["_date"] == latest_d].copy()
+                session_date = str(latest_d)
+                is_today = False
+
+        candles = []
+        for _, row in sess.iterrows():
+            ts = row["time"]
+            candles.append({
+                "time": ts.strftime("%Y-%m-%d %H:%M") if iv != "1d" else ts.strftime("%Y-%m-%d"),
+                "hhmm": ts.strftime("%H:%M"),
+                "sec": ts.hour * 3600 + ts.minute * 60 + ts.second,
+                "open": round(float(row["open"]), 2),
+                "high": round(float(row["high"]), 2),
+                "low": round(float(row["low"]), 2),
+                "close": round(float(row["close"]), 2),
+                "sma": round(float(row["sma"]), 2) if pd.notna(row["sma"]) else None,
+                "upper": round(float(row["upper"]), 2) if pd.notna(row["upper"]) else None,
+                "lower": round(float(row["lower"]), 2) if pd.notna(row["lower"]) else None,
+            })
+
+        def _snap_candle(hhmmss: str):
+            if not candles or not hhmmss or hhmmss == "-":
+                return None
+            try:
+                parts = [int(x) for x in str(hhmmss).split(":")]
+                t_sec = parts[0] * 3600 + parts[1] * 60 + (parts[2] if len(parts) > 2 else 0)
+            except Exception:
+                return None
+            earlier = [c for c in candles if c["sec"] <= t_sec]
+            return earlier[-1] if earlier else min(candles, key=lambda c: abs(c["sec"] - t_sec))
+
+        with self.lock:
+            open_pos = [dict(p) for p in self.state.get("positions", [])]
+            closed_pos = [dict(c) for c in self.state.get("closed", [])]
+
+        trades = []
+        if candles:
+            y_vals = [c["high"] for c in candles] + [c["low"] for c in candles]
+            y_span = max(max(y_vals) - min(y_vals), 10.0)
+            step = y_span * 0.04
+            stack_counts = {}
+
+            def _add_marker(kind, pos, time_str, px_val, reason=""):
+                c = _snap_candle(time_str)
+                if not c:
+                    return
+                opt = pos.get("opt", "")
+                strike = pos.get("strike", "")
+                above = (kind == "ENTRY" and opt == "CE") or (kind == "EXIT" and opt == "PE")
+                key = (c["time"], above)
+                idx_stack = stack_counts.get(key, 0)
+                stack_counts[key] = idx_stack + 1
+                base_y = c["high"] if above else c["low"]
+                y_pos = round(base_y + (idx_stack + 1) * step * (1 if above else -1), 2)
+                if kind == "ENTRY":
+                    label = f"{strike}{opt} SHORT {px_val}"
+                    color = "#16a34a" if opt == "PE" else "#dc2626"
+                    shape = "triangle-up" if opt == "PE" else "triangle-down"
+                else:
+                    r_txt = f" ({reason})" if reason else ""
+                    label = f"{strike}{opt} EXIT {px_val}{r_txt}"
+                    color = "#c026d3"
+                    shape = "triangle-down" if opt == "PE" else "triangle-up"
+                trades.append({
+                    "kind": kind,
+                    "time": c["time"],
+                    "hhmm": str(time_str),
+                    "y": y_pos,
+                    "spot": pos.get("entry_spot") if kind == "ENTRY" else c["close"],
+                    "opt": opt,
+                    "strike": strike,
+                    "symbol": pos.get("symbol", ""),
+                    "price": px_val,
+                    "pnl": pos.get("pnl") if kind == "ENTRY" else pos.get("realized"),
+                    "reason": reason,
+                    "label": label,
+                    "color": color,
+                    "shape": shape,
+                    "above": above,
+                })
+
+            for p in open_pos + closed_pos:
+                _add_marker("ENTRY", p, p.get("entry_time") or p.get("time"), p.get("entry"))
+            for p in closed_pos:
+                _add_marker("EXIT", p, p.get("exit_time"), p.get("exit"), p.get("exit_reason", ""))
+
+        return {
+            "candles": candles,
+            "trades": trades,
+            "timeframe": iv,
+            "sma_period": period,
+            "threshold_pct": thr,
+            "session_date": session_date,
+            "is_today": is_today,
+            "error": None,
+        }
 
     # ---------- control ----------
     def start(self, cfg):
@@ -194,7 +353,11 @@ class Engine:
         period = as_int(cfg.get("SMA_PERIOD", 20), 20)
         thr = as_float(cfg.get("SMA_THRESHOLD_PCT", 0.1), 0.1)
 
-        df, spot = self.fetch_spot_df(timeframe=timeframe, min_candles=period)
+        df, spot = self.fetch_spot_df(
+            timeframe=timeframe,
+            min_candles=period,
+            tz_name=cfg.get("TIMEZONE", ""),
+        )
         if df is None:
             with self.lock:
                 self.state["note"] = "spot feed down, waiting"
