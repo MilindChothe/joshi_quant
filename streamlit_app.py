@@ -208,17 +208,26 @@ def render_live_dashboard():
     p3.metric("Realised P/L", f"{summary['realised']:+.2f}")
     p4.metric("Net traded value", f"{summary['traded_value']:.2f}")
 
-    chart_data = ENGINE.get_chart_data(get_config())
-    sess_lbl = "Today" if chart_data.get("is_today") else f"Latest session ({chart_data.get('session_date')})"
-    st.subheader(
-        f"NIFTY 50 Index ({chart_data.get('timeframe')}) · "
-        f"SMA({chart_data.get('sma_period')}) ± {chart_data.get('threshold_pct')}% · {sess_lbl}"
-    )
-    chart_obj = build_nifty_chart(chart_data)
-    if chart_obj is not None:
-        st.altair_chart(chart_obj, use_container_width=True)
+    if not hasattr(ENGINE, "get_chart_data"):
+        if not getattr(ENGINE, "running", False):
+            import importlib
+            import engine as _engine_mod
+            importlib.reload(_engine_mod)
+            st.cache_resource.clear()
+            st.rerun()
+        st.warning("Code updated while engine is running — stop engine & press 'C' (Clear cache) or Reboot app to load chart.")
     else:
-        st.info(chart_data.get("error") or "Waiting for NIFTY chart data...")
+        chart_data = ENGINE.get_chart_data(get_config())
+        sess_lbl = "Today" if chart_data.get("is_today") else f"Latest session ({chart_data.get('session_date')})"
+        st.subheader(
+            f"NIFTY 50 Index ({chart_data.get('timeframe')}) · "
+            f"SMA({chart_data.get('sma_period')}) ± {chart_data.get('threshold_pct')}% · {sess_lbl}"
+        )
+        chart_obj = build_nifty_chart(chart_data)
+        if chart_obj is not None:
+            st.altair_chart(chart_obj, use_container_width=True)
+        else:
+            st.info(chart_data.get("error") or "Waiting for NIFTY chart data...")
 
     st.subheader("Today's Positions (Open + Closed)")
     rows = []
