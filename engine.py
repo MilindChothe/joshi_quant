@@ -13,7 +13,7 @@ from telegram_utils import send_telegram, positions_text
 
 
 class Engine:
-    _rev = 7
+    _rev = 8
 
     def __init__(self):
         self.running = False
@@ -378,6 +378,8 @@ class Engine:
         opt_cache = {}  # (strike, opt) -> {hhmm: {open, high, low, close}}
 
         def _get_opt_candles(k_st: int, opt: str):
+            if not hasattr(kb, "fetch_option_candles"):
+                return {}
             key = (int(k_st), opt)
             if key not in opt_cache:
                 opt_cache[key] = kb.fetch_option_candles(

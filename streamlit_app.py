@@ -218,7 +218,7 @@ def render_live_dashboard():
     p3.metric("Realised P/L", f"{summary['realised']:+.2f}")
     p4.metric("Net traded value", f"{summary['traded_value']:.2f}")
 
-    if getattr(ENGINE, "_rev", 0) < 7:
+    if getattr(ENGINE, "_rev", 0) < 8:
         st.warning("Code updated while engine is running — stop engine & Rerun (R) or Reboot app in Manage app to load latest engine.")
     else:
         bt = st.session_state.get("backtest_result")
@@ -337,14 +337,21 @@ def render_live_dashboard():
 
 
 def main():
-    if getattr(ENGINE, "_rev", 0) < 7 and not getattr(ENGINE, "running", False):
+    from brokers import KotakBroker as _KB
+    _stale = getattr(ENGINE, "_rev", 0) < 8 or not hasattr(_KB, "fetch_option_candles")
+    if _stale and not getattr(ENGINE, "running", False):
         import importlib
-        import config as _cfg_mod
-        import strategy as _strategy_mod
-        import engine as _engine_mod
-        importlib.reload(_cfg_mod)
-        importlib.reload(_strategy_mod)
-        importlib.reload(_engine_mod)
+        for _mname in (
+            "config",
+            "strategy",
+            "expiry_utils",
+            "option_chain",
+            "telegram_utils",
+            "brokers",
+            "engine",
+            "app",
+        ):
+            importlib.reload(importlib.import_module(_mname))
         st.cache_resource.clear()
         st.rerun()
     init_runtime()
