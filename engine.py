@@ -12,6 +12,8 @@ from telegram_utils import send_telegram, positions_text
 
 
 class Engine:
+    _rev = 2
+
     def __init__(self):
         self.running = False
         self.thread = None

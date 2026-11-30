@@ -208,18 +208,8 @@ def render_live_dashboard():
     p3.metric("Realised P/L", f"{summary['realised']:+.2f}")
     p4.metric("Net traded value", f"{summary['traded_value']:.2f}")
 
-    if not hasattr(ENGINE, "get_chart_data"):
-        if not getattr(ENGINE, "running", False):
-            import importlib
-            import config as _cfg_mod
-            import strategy as _strategy_mod
-            import engine as _engine_mod
-            importlib.reload(_cfg_mod)
-            importlib.reload(_strategy_mod)
-            importlib.reload(_engine_mod)
-            st.cache_resource.clear()
-            st.rerun()
-        st.warning("Code updated while engine is running — stop engine & press 'C' (Clear cache) or Reboot app to load chart.")
+    if getattr(ENGINE, "_rev", 0) < 2:
+        st.warning("Code updated while engine is running — stop engine & Rerun (R) or Reboot app in Manage app to load chart.")
     else:
         chart_data = ENGINE.get_chart_data(get_config())
         sess_lbl = "Today" if chart_data.get("is_today") else f"Latest session ({chart_data.get('session_date')})"
@@ -281,6 +271,16 @@ def render_live_dashboard():
 
 
 def main():
+    if getattr(ENGINE, "_rev", 0) < 2 and not getattr(ENGINE, "running", False):
+        import importlib
+        import config as _cfg_mod
+        import strategy as _strategy_mod
+        import engine as _engine_mod
+        importlib.reload(_cfg_mod)
+        importlib.reload(_strategy_mod)
+        importlib.reload(_engine_mod)
+        st.cache_resource.clear()
+        st.rerun()
     init_runtime()
     st.title("20 SMA Intraday Option Selling")
     st.caption("NIFTY spot SMA | Kotak Neo Live + Paper | Streamlit Dashboard")
