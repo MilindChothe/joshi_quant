@@ -57,18 +57,26 @@ def status():
     credit = sum(p.get("entry", 0) * abs(p.get("qty", 0)) for p in st.get("positions", []))
     credit += sum(c.get("entry", 0) * abs(c.get("qty", 0)) for c in closed)
     debit = sum(c.get("exit", 0) * abs(c.get("qty", 0)) for c in closed)
+    cfg = get_config()
     summary = {
         "unrealised": open_pnl,
         "realised": realised,
         "net": round(realised + open_pnl, 2),
         "traded_value": round(credit - debit, 2),
+        "market_live": ENGINE.is_market_live_window(cfg),
     }
-    return jsonify({"cfg": get_config(), "state": st, "summary": summary})
+    return jsonify({"cfg": cfg, "state": st, "summary": summary})
 
 
 @app.route("/api/chart")
 def chart():
     return jsonify(ENGINE.get_chart_data(get_config()))
+
+
+@app.route("/api/backtest", methods=["POST"])
+def backtest():
+    res = ENGINE.run_today_backtest(get_config())
+    return jsonify(res), (200 if res.get("ok") else 403)
 
 
 @app.route("/api/save", methods=["POST"])

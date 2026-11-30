@@ -3,12 +3,13 @@
 Run with:
     streamlit run streamlit_app.py
 """
+from datetime import datetime
 import altair as alt
 import pandas as pd
 import streamlit as st
 
 from app import publish_ip
-from config import CRED_KEYS, STRATEGY_KEYS, ensure_env, get_config, now_tz, save_config
+from config import CRED_KEYS, STRATEGY_KEYS, ensure_env, get_config, now_tz, save_config, today_tz
 from engine import ENGINE
 
 
@@ -48,6 +49,15 @@ def _snapshot():
         "traded_value": round(credit - debit, 2),
     }
     return st_copy, summary
+
+
+def _csv_filename(date_str: str = "") -> str:
+    """Format CSV filename as e.g. '30Nov2026 Mon.csv'."""
+    try:
+        d = datetime.strptime(date_str, "%Y-%m-%d").date() if date_str else today_tz()
+    except Exception:
+        d = today_tz()
+    return f"{d.strftime('%d%b%Y %a')}.csv"
 
 
 def _square_off():
@@ -208,10 +218,13 @@ def render_live_dashboard():
     p3.metric("Realised P/L", f"{summary['realised']:+.2f}")
     p4.metric("Net traded value", f"{summary['traded_value']:.2f}")
 
-    if getattr(ENGINE, "_rev", 0) < 2:
-        st.warning("Code updated while engine is running — stop engine & Rerun (R) or Reboot app in Manage app to load chart.")
+    if getattr(ENGINE, "_rev", 0) < 7:
+        st.warning("Code updated while engine is running — stop engine & Rerun (R) or Reboot app in Manage app to load latest engine.")
     else:
+        bt = st.session_state.get("backtest_result")
         chart_data = ENGINE.get_chart_data(get_config())
+        if bt and bt.get("ok") and bt.get("markers") and not chart_data.get("trades"):
+            chart_data = dict(chart_data, trades=bt["markers"])
         sess_lbl = "Today" if chart_data.get("is_today") else f"Latest session ({chart_data.get('session_date')})"
         st.subheader(
             f"NIFTY 50 Index ({chart_data.get('timeframe')}) · "
@@ -222,6 +235,52 @@ def render_live_dashboard():
             st.altair_chart(chart_obj, use_container_width=True)
         else:
             st.info(chart_data.get("error") or "Waiting for NIFTY chart data...")
+
+        if bt:
+            if not bt.get("ok"):
+                st.warning(bt.get("error") or "Backtest unavailable.")
+            else:
+                st.subheader(
+                    f"Backtest Simulation ({bt.get('session_date')} · {bt.get('timeframe')} · "
+                    f"Expiry {bt.get('expiry')} · Source: {bt.get('price_source', 'BSM')})"
+                )
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Simulated P/L", f"{bt['total_pnl']:+.2f}")
+                m2.metric("Trades (Legs)", len(bt["trades"]))
+                m3.metric("Wins / Losses", f"{bt['wins']} / {bt['losses']}")
+                m4.metric("Price Source", bt.get("price_source", "BSM"))
+                if bt["trades"]:
+                    bt_rows = [
+                        {
+                            "Name": t["symbol"],
+                            "Leg": t["tag"],
+                            "Signal": t["signal"],
+                            "Qty": t["qty"],
+                            "Entry": t["entry"],
+                            "Exit": t["exit"],
+                            "Entry time": t["entry_time"],
+                            "Exit time": t["exit_time"],
+                            "Spot in": t["entry_spot"],
+                            "Spot out": t["exit_spot"],
+                            "P/L": t["realized"],
+                            "Reason": t["exit_reason"],
+                            "Source": t.get("source", "BSM"),
+                        }
+                        for t in bt["trades"]
+                    ]
+                    st.dataframe(bt_rows, use_container_width=True, hide_index=True)
+                    st.download_button(
+                        "⬇ Download CSV",
+                        data=pd.DataFrame(bt_rows).to_csv(index=False).encode("utf-8"),
+                        file_name=_csv_filename(bt.get("session_date", "")),
+                        mime="text/csv",
+                        key="dl_backtest_csv",
+                    )
+                else:
+                    st.info("No entry signals triggered in this session with current settings.")
+                st.caption(
+                    "Uses Kotak Neo historical_data() option candles when KOTAK_CONSUMER_KEY is set and active contract candles return; otherwise falls back to Black-Scholes estimates."
+                )
 
     st.subheader("Today's Positions (Open + Closed)")
     rows = []
@@ -256,6 +315,13 @@ def render_live_dashboard():
         )
     if rows:
         st.dataframe(rows, use_container_width=True, hide_index=True)
+        st.download_button(
+            "⬇ Download CSV",
+            data=pd.DataFrame(rows).to_csv(index=False).encode("utf-8"),
+            file_name=_csv_filename(),
+            mime="text/csv",
+            key="dl_positions_csv",
+        )
     else:
         st.info("No trades today.")
 
@@ -271,7 +337,7 @@ def render_live_dashboard():
 
 
 def main():
-    if getattr(ENGINE, "_rev", 0) < 2 and not getattr(ENGINE, "running", False):
+    if getattr(ENGINE, "_rev", 0) < 7 and not getattr(ENGINE, "running", False):
         import importlib
         import config as _cfg_mod
         import strategy as _strategy_mod
@@ -285,7 +351,9 @@ def main():
     st.title("20 SMA Intraday Option Selling")
     st.caption("NIFTY spot SMA | Kotak Neo Live + Paper | Streamlit Dashboard")
 
-    b1, b2, b3, b4 = st.columns([1, 1, 1, 3])
+    cfg_now = get_config()
+    market_live = ENGINE.is_market_live_window(cfg_now) if hasattr(ENGINE, "is_market_live_window") else False
+    b1, b2, b3, b4, b5 = st.columns([1, 1, 1, 1.3, 1.7])
     if b1.button("▶ Start", type="primary", use_container_width=True):
         publish_ip("strategy started (streamlit)")
         ENGINE.start(get_config())
@@ -296,8 +364,22 @@ def main():
     if b3.button("Square-off", use_container_width=True):
         _square_off()
         st.rerun()
-    if not hasattr(st, "fragment") and b4.button("🔄 Refresh"):
+    if b4.button(
+        "📊 Backtest Today",
+        disabled=market_live,
+        use_container_width=True,
+        help="Disabled during live market hours (Mon-Fri 09:15-15:45 IST)",
+    ):
+        st.session_state["backtest_result"] = ENGINE.run_today_backtest(get_config())
         st.rerun()
+    if st.session_state.get("backtest_result"):
+        if b5.button("Clear Backtest", use_container_width=True):
+            st.session_state.pop("backtest_result", None)
+            st.rerun()
+    elif not hasattr(st, "fragment") and b5.button("🔄 Refresh"):
+        st.rerun()
+    if market_live:
+        st.caption("Backtest Today is disabled during live market hours (09:15–15:45 IST).")
 
     render_live_dashboard()
 

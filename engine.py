@@ -1,18 +1,19 @@
 """Background trading engine: 20-SMA signal + paper/live order handling + 15-min telegram."""
+import math
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, time as dtime
 import pandas as pd
 
 from config import get_config, as_float, as_int, as_bool, now_tz, today_tz, get_tz
-from strategy import sma_signal, add_sma
+from strategy import sma_signal
 from expiry_utils import resolve_expiry
 from brokers import PaperBroker, KotakBroker
 from telegram_utils import send_telegram, positions_text
 
 
 class Engine:
-    _rev = 2
+    _rev = 7
 
     def __init__(self):
         self.running = False
@@ -114,7 +115,122 @@ class Engine:
             self.log(f"spot feed down, cycle skipped: {e}")
             return None, None
 
-    def get_chart_data(self, cfg=None):
+    @staticmethod
+    def is_market_live_window(cfg=None) -> bool:
+        """True during live NSE market window (Mon-Fri 09:15 to 15:45 in configured timezone)."""
+        cfg = cfg or get_config()
+        now = now_tz(str(cfg.get("TIMEZONE", "Asia/Kolkata") or "Asia/Kolkata"))
+        if now.weekday() >= 5:
+            return False
+        return dtime(9, 15) <= now.time() <= dtime(15, 45)
+
+    @staticmethod
+    def _build_trade_markers(candles, open_pos, closed_pos):
+        """Map open/closed trade entry & exit events onto candle timestamps."""
+        if not candles:
+            return []
+
+        def _snap_candle(hhmmss: str):
+            if not hhmmss or hhmmss == "-":
+                return None
+            try:
+                parts = [int(x) for x in str(hhmmss).split(":")]
+                t_sec = parts[0] * 3600 + parts[1] * 60 + (parts[2] if len(parts) > 2 else 0)
+            except Exception:
+                return None
+            earlier = [c for c in candles if c["sec"] <= t_sec]
+            return earlier[-1] if earlier else min(candles, key=lambda c: abs(c["sec"] - t_sec))
+
+        y_vals = [c["high"] for c in candles] + [c["low"] for c in candles]
+        y_span = max(max(y_vals) - min(y_vals), 10.0)
+        step = y_span * 0.04
+        stack_counts = {}
+        trades = []
+
+        def _add_marker(kind, pos, time_str, px_val, reason=""):
+            c = _snap_candle(time_str)
+            if not c:
+                return
+            opt = pos.get("opt", "")
+            strike = pos.get("strike", "")
+            above = (kind == "ENTRY" and opt == "CE") or (kind == "EXIT" and opt == "PE")
+            key = (c["time"], above)
+            idx_stack = stack_counts.get(key, 0)
+            stack_counts[key] = idx_stack + 1
+            base_y = c["high"] if above else c["low"]
+            y_pos = round(base_y + (idx_stack + 1) * step * (1 if above else -1), 2)
+            if kind == "ENTRY":
+                label = f"{strike}{opt} SHORT {px_val}"
+                color = "#16a34a" if opt == "PE" else "#dc2626"
+                shape = "triangle-up" if opt == "PE" else "triangle-down"
+            else:
+                r_txt = f" ({reason})" if reason else ""
+                label = f"{strike}{opt} EXIT {px_val}{r_txt}"
+                color = "#c026d3"
+                shape = "triangle-down" if opt == "PE" else "triangle-up"
+            trades.append({
+                "kind": kind,
+                "time": c["time"],
+                "hhmm": str(time_str),
+                "y": y_pos,
+                "spot": pos.get("entry_spot") if kind == "ENTRY" else c["close"],
+                "opt": opt,
+                "strike": strike,
+                "symbol": pos.get("symbol", ""),
+                "price": px_val,
+                "pnl": pos.get("pnl") if kind == "ENTRY" else pos.get("realized"),
+                "reason": reason,
+                "label": label,
+                "color": color,
+                "shape": shape,
+                "above": above,
+            })
+
+        for p in open_pos + closed_pos:
+            _add_marker("ENTRY", p, p.get("entry_time") or p.get("time"), p.get("entry"))
+        for p in closed_pos:
+            _add_marker("EXIT", p, p.get("exit_time"), p.get("exit"), p.get("exit_reason", ""))
+        return trades
+
+    @staticmethod
+    def _bsm_price(spot: float, strike: float, t_years: float, iv: float, opt: str, r: float = 0.065) -> float:
+        """Black-Scholes European option price rounded to NSE 0.05 tick."""
+        t = max(float(t_years), 1.0 / (365.0 * 24.0))
+        s = max(float(spot), 1.0)
+        k = max(float(strike), 1.0)
+        vol = max(float(iv), 0.02)
+        sqrt_t = math.sqrt(t)
+        d1 = (math.log(s / k) + (r + 0.5 * vol * vol) * t) / (vol * sqrt_t)
+        d2 = d1 - vol * sqrt_t
+        cdf = lambda x: 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+        disc = math.exp(-r * t)
+        if opt == "CE":
+            px = s * cdf(d1) - k * disc * cdf(d2)
+        else:
+            px = k * disc * cdf(-d2) - s * cdf(-d1)
+        return max(round(round(px / 0.05) * 0.05, 2), 0.05)
+
+    def _estimate_iv_from_chain(self, expiry, spot_ref: float, sess_date) -> float:
+        """Best-effort ATM IV calibration from live NSE snapshot; falls back to 0.14 if unreachable."""
+        try:
+            from option_chain import fetch_chain_v3, ltps_for
+            from expiry_utils import round_strike
+            ch, _ = fetch_chain_v3("NIFTY", expiry)
+            ltps = ltps_for(ch)
+            atm = round_strike(spot_ref, 50)
+            px = ltps.get((atm, "CE")) or ltps.get((atm, "PE"))
+            if px and px > 1:
+                dte = max((expiry - sess_date).days, 1)
+                t_yrs = dte / 365.0
+                # Brenner-Subrahmanyam ATM approx: C ~= 0.4 * S * sigma * sqrt(T)
+                iv = px / (0.3989 * spot_ref * math.sqrt(t_yrs))
+                if 0.05 <= iv <= 0.60:
+                    return round(iv, 4)
+        except Exception:
+            pass
+        return 0.14
+
+    def get_chart_data(self, cfg=None, custom_open=None, custom_closed=None):
         """Return today's (or latest session's) OHLC + SMA/bands + open/closed trade markers."""
         cfg = cfg or get_config()
         timeframe = str(cfg.get("TIMEFRAME", "5m") or "5m").strip()
@@ -177,72 +293,15 @@ class Engine:
                 "lower": round(float(row["lower"]), 2) if pd.notna(row["lower"]) else None,
             })
 
-        def _snap_candle(hhmmss: str):
-            if not candles or not hhmmss or hhmmss == "-":
-                return None
-            try:
-                parts = [int(x) for x in str(hhmmss).split(":")]
-                t_sec = parts[0] * 3600 + parts[1] * 60 + (parts[2] if len(parts) > 2 else 0)
-            except Exception:
-                return None
-            earlier = [c for c in candles if c["sec"] <= t_sec]
-            return earlier[-1] if earlier else min(candles, key=lambda c: abs(c["sec"] - t_sec))
+        if custom_open is not None or custom_closed is not None:
+            open_pos = [dict(p) for p in (custom_open or [])]
+            closed_pos = [dict(c) for c in (custom_closed or [])]
+        else:
+            with self.lock:
+                open_pos = [dict(p) for p in self.state.get("positions", [])]
+                closed_pos = [dict(c) for c in self.state.get("closed", [])]
 
-        with self.lock:
-            open_pos = [dict(p) for p in self.state.get("positions", [])]
-            closed_pos = [dict(c) for c in self.state.get("closed", [])]
-
-        trades = []
-        if candles:
-            y_vals = [c["high"] for c in candles] + [c["low"] for c in candles]
-            y_span = max(max(y_vals) - min(y_vals), 10.0)
-            step = y_span * 0.04
-            stack_counts = {}
-
-            def _add_marker(kind, pos, time_str, px_val, reason=""):
-                c = _snap_candle(time_str)
-                if not c:
-                    return
-                opt = pos.get("opt", "")
-                strike = pos.get("strike", "")
-                above = (kind == "ENTRY" and opt == "CE") or (kind == "EXIT" and opt == "PE")
-                key = (c["time"], above)
-                idx_stack = stack_counts.get(key, 0)
-                stack_counts[key] = idx_stack + 1
-                base_y = c["high"] if above else c["low"]
-                y_pos = round(base_y + (idx_stack + 1) * step * (1 if above else -1), 2)
-                if kind == "ENTRY":
-                    label = f"{strike}{opt} SHORT {px_val}"
-                    color = "#16a34a" if opt == "PE" else "#dc2626"
-                    shape = "triangle-up" if opt == "PE" else "triangle-down"
-                else:
-                    r_txt = f" ({reason})" if reason else ""
-                    label = f"{strike}{opt} EXIT {px_val}{r_txt}"
-                    color = "#c026d3"
-                    shape = "triangle-down" if opt == "PE" else "triangle-up"
-                trades.append({
-                    "kind": kind,
-                    "time": c["time"],
-                    "hhmm": str(time_str),
-                    "y": y_pos,
-                    "spot": pos.get("entry_spot") if kind == "ENTRY" else c["close"],
-                    "opt": opt,
-                    "strike": strike,
-                    "symbol": pos.get("symbol", ""),
-                    "price": px_val,
-                    "pnl": pos.get("pnl") if kind == "ENTRY" else pos.get("realized"),
-                    "reason": reason,
-                    "label": label,
-                    "color": color,
-                    "shape": shape,
-                    "above": above,
-                })
-
-            for p in open_pos + closed_pos:
-                _add_marker("ENTRY", p, p.get("entry_time") or p.get("time"), p.get("entry"))
-            for p in closed_pos:
-                _add_marker("EXIT", p, p.get("exit_time"), p.get("exit"), p.get("exit_reason", ""))
-
+        trades = self._build_trade_markers(candles, open_pos, closed_pos)
         return {
             "candles": candles,
             "trades": trades,
@@ -252,6 +311,317 @@ class Engine:
             "session_date": session_date,
             "is_today": is_today,
             "error": None,
+        }
+
+    def run_today_backtest(self, cfg=None):
+        """Simulate today's (or latest session's) trades on real NIFTY candles using .env rules.
+        Refuses to run during live NSE hours (Mon-Fri 09:15-15:45)."""
+        cfg = cfg or get_config()
+        if self.is_market_live_window(cfg):
+            return {
+                "ok": False,
+                "error": "Backtest is disabled during live market hours (09:15–15:45).",
+                "trades": [],
+                "markers": [],
+            }
+
+        chart = self.get_chart_data(cfg, custom_open=[], custom_closed=[])
+        candles = chart.get("candles") or []
+        if not candles:
+            return {
+                "ok": False,
+                "error": chart.get("error") or "No NIFTY candles available to backtest.",
+                "trades": [],
+                "markers": [],
+            }
+
+        from datetime import date as _date
+        sess_date = datetime.strptime(chart["session_date"], "%Y-%m-%d").date()
+        try:
+            entry_t = datetime.strptime(cfg.get("ENTRY_TIME", "09:16"), "%H:%M").time()
+            exit_t = datetime.strptime(cfg.get("EXIT_TIME", "15:10"), "%H:%M").time()
+        except Exception:
+            entry_t = dtime(9, 16)
+            exit_t = dtime(15, 10)
+
+        prem1 = as_float(cfg.get("SHORT_PREMIUM_1", 50), 50)
+        prem2 = as_float(cfg.get("SHORT_PREMIUM_2", 30), 30)
+        sl1 = as_float(cfg.get("SL_POINTS_1", 15), 15)
+        sl2 = as_float(cfg.get("SL_PCT_2", 25), 25)
+        qty = as_int(cfg.get("NIFTY_LOT_QTY", 75), 75) * as_int(cfg.get("LOTS", 1), 1)
+        wd = as_int(cfg.get("EXPIRY_WEEKDAY", 1), 1)
+        nxt = as_bool(cfg.get("USE_NEXT_WEEKLY", True))
+        active = str(cfg.get("ACTIVE_LEGS", "BOTH") or "BOTH").strip().upper()
+        if active in ("1", "LEG1"):
+            use1, use2 = True, False
+        elif active in ("2", "LEG2"):
+            use1, use2 = False, True
+        else:
+            use1, use2 = True, True
+        if prem1 <= 0:
+            use1 = False
+        if prem2 <= 0:
+            use2 = False
+
+        expiry = None
+        if chart["is_today"]:
+            try:
+                from option_chain import resolve_live_expiry
+                expiry = resolve_live_expiry(nxt, today=sess_date)
+            except Exception:
+                expiry = None
+        expiry = expiry or resolve_expiry(sess_date, wd, nxt)
+        tz_name = str(cfg.get("TIMEZONE", "Asia/Kolkata") or "Asia/Kolkata").strip()
+        sigma = self._estimate_iv_from_chain(expiry, candles[0]["close"], sess_date)
+
+        kb = self.kotak if (self.kotak and self.kotak.client) else KotakBroker(cfg)
+        opt_cache = {}  # (strike, opt) -> {hhmm: {open, high, low, close}}
+
+        def _get_opt_candles(k_st: int, opt: str):
+            key = (int(k_st), opt)
+            if key not in opt_cache:
+                opt_cache[key] = kb.fetch_option_candles(
+                    int(k_st), opt, expiry, sess_date,
+                    interval=chart["timeframe"], tz_name=tz_name,
+                )
+            return opt_cache[key]
+
+        def _opt_px(k_st: int, opt: str, bar_hhmm: str, spot_px: float, t_yrs: float, field: str = "close"):
+            candles_map = _get_opt_candles(k_st, opt)
+            oc = candles_map.get(bar_hhmm)
+            if oc and oc.get(field) and oc[field] > 0:
+                return round(float(oc[field]), 2), True
+            # If this 5-min bar had 0 prints, carry forward prior Kotak close for MTM/exit (not for SL high)
+            if field == "close" and candles_map:
+                prior = [t for t in sorted(candles_map) if t <= bar_hhmm]
+                if prior:
+                    last_c = candles_map[prior[-1]].get("close")
+                    if last_c and last_c > 0:
+                        return round(float(last_c), 2), True
+            return self._bsm_price(spot_px, k_st, t_yrs, sigma, opt), False
+
+        def _t_years(sec_of_day: int) -> float:
+            dte_days = max((expiry - sess_date).days, 0)
+            rem_day = max((15 * 3600 + 30 * 60 - sec_of_day) / (6.25 * 3600), 0.05)
+            return max((dte_days + rem_day) / 365.0, 1.0 / (365.0 * 24.0))
+
+        def _kotak_print(k_st: int, opt: str, bar_hhmm: str, field: str = "open"):
+            candles_map = _get_opt_candles(k_st, opt)
+            oc = candles_map.get(bar_hhmm)
+            if oc and oc.get(field) and oc[field] > 0:
+                return round(float(oc[field]), 2)
+            if candles_map:
+                prior = [t for t in sorted(candles_map) if t <= bar_hhmm]
+                if prior:
+                    cl = candles_map[prior[-1]].get("close")
+                    if cl and cl > 0:
+                        return round(float(cl), 2)
+            return None
+
+        def _pick_strike(spot_px: float, t_yrs: float, opt: str, target_prem: float, bar_hhmm: str):
+            from expiry_utils import round_strike
+            atm = round_strike(spot_px, 50)
+            best_bsm = None
+            for k in range(atm - 2000, atm + 2050, 50):
+                px = self._bsm_price(spot_px, k, t_yrs, sigma, opt)
+                if 0 < px <= target_prem:
+                    if best_bsm is None or px > best_bsm[1]:
+                        best_bsm = (k, px)
+            if not best_bsm:
+                return None, False
+
+            # If Kotak historical candles are available, walk from liquid near-ATM strike
+            # to find the highest real open print <= target_prem (matching live pick_strikes).
+            toward_atm = 50 if opt == "PE" else -50
+            toward_otm = -toward_atm
+            k_start = atm - 100 if opt == "PE" else atm + 100
+            p_start = _kotak_print(k_start, opt, bar_hhmm, field="open")
+            if p_start is None:
+                p_atm = _kotak_print(atm, opt, bar_hhmm, field="open")
+                if p_atm is None:
+                    return best_bsm, False
+                k_start, p_start = atm, p_atm
+
+            if p_start <= target_prem:
+                best_k = (k_start, p_start)
+                cur = k_start
+                for _ in range(12):
+                    nxt_k = cur + toward_atm
+                    pn = _kotak_print(nxt_k, opt, bar_hhmm, field="open")
+                    if pn is not None and pn <= target_prem:
+                        best_k = (nxt_k, pn)
+                        cur = nxt_k
+                    else:
+                        break
+                return best_k, True
+
+            # p_start > target_prem: step OTM by 100 until <= target_prem, then check the 50-pt inner neighbor
+            cur = k_start
+            for _ in range(20):
+                nxt_k = cur + 2 * toward_otm
+                pn = _kotak_print(nxt_k, opt, bar_hhmm, field="open")
+                if pn is None:
+                    # Try 50-pt step in case 100-pt step skipped into illiquid strike
+                    mid_k = cur + toward_otm
+                    pm = _kotak_print(mid_k, opt, bar_hhmm, field="open")
+                    if pm is not None and 0 < pm <= target_prem:
+                        return (mid_k, pm), True
+                    break
+                if pn <= target_prem:
+                    mid_k = nxt_k + toward_atm
+                    pm = _kotak_print(mid_k, opt, bar_hhmm, field="open")
+                    if pm is not None and 0 < pm <= target_prem:
+                        return (mid_k, pm), True
+                    return (nxt_k, pn), True
+                cur = nxt_k
+            return best_bsm, False
+
+        def _bar_time(c):
+            return dtime(c["sec"] // 3600, (c["sec"] % 3600) // 60, c["sec"] % 60)
+
+        signal = "FLAT"
+        open_legs = []
+        closed_legs = []
+        kotak_hits = 0
+        bsm_hits = 0
+
+        def _close_leg(leg, exit_px: float, ex_kotak: bool, bar, reason: str, exit_spot: float = None):
+            nonlocal kotak_hits, bsm_hits
+            if ex_kotak:
+                kotak_hits += 1
+            else:
+                bsm_hits += 1
+            in_k = leg.get("in_kotak", False)
+            src = "Kotak" if (in_k and ex_kotak) else ("BSM" if (not in_k and not ex_kotak) else "Mixed")
+            pnl = round((leg["entry"] - exit_px) * qty, 2)
+            closed_legs.append({
+                "symbol": leg["symbol"],
+                "tag": leg["tag"],
+                "signal": leg["signal"],
+                "opt": leg["opt"],
+                "strike": leg["strike"],
+                "qty": -qty,
+                "entry": leg["entry"],
+                "exit": round(exit_px, 2),
+                "entry_time": leg["entry_time"],
+                "exit_time": f"{bar['hhmm']}:00",
+                "entry_spot": leg["entry_spot"],
+                "exit_spot": round(float(exit_spot if exit_spot is not None else bar["open"]), 2),
+                "realized": pnl,
+                "exit_reason": reason,
+                "source": src,
+            })
+
+        for idx_bar, bar in enumerate(candles):
+            bt = _bar_time(bar)
+            t_yrs = _t_years(bar["sec"])
+            sma, upper, lower = bar.get("sma"), bar.get("upper"), bar.get("lower")
+            if sma is not None and upper is not None and lower is not None:
+                if bar["close"] > upper:
+                    raw = "LONG"
+                elif bar["close"] < lower:
+                    raw = "SHORT"
+                else:
+                    raw = "HOLD"
+            else:
+                raw = "HOLD"
+
+            new_sig = raw if raw != "HOLD" else signal
+
+            # Time exit (at exact exit_t candle open) or final bar close
+            is_last_bar = (idx_bar == len(candles) - 1)
+            if (bt >= exit_t or is_last_bar) and open_legs:
+                is_time_exit = (bt >= exit_t)
+                reason = "time" if is_time_exit else "session-end"
+                ex_field = "open" if is_time_exit else "close"
+                ex_spot = bar["open"] if is_time_exit else bar["close"]
+                for leg in open_legs:
+                    ex_px, ex_k = _opt_px(leg["strike"], leg["opt"], bar["hhmm"], ex_spot, t_yrs, field=ex_field)
+                    _close_leg(leg, ex_px, ex_k, bar, reason, exit_spot=ex_spot)
+                open_legs = []
+                signal = "FLAT"
+                continue
+
+            if not (entry_t <= bt < exit_t):
+                continue
+
+            # Intra-bar worst-case SL check for open short legs (real option candle high if Kotak available)
+            surviving = []
+            for leg in open_legs:
+                worst_spot = bar["low"] if leg["opt"] == "PE" else bar["high"]
+                worst_px, sl_k = _opt_px(leg["strike"], leg["opt"], bar["hhmm"], worst_spot, t_yrs, field="high")
+                if leg["tag"] == "LEG1":
+                    sl_trig = round(leg["entry"] + sl1, 2)
+                else:
+                    sl_trig = round(leg["entry"] * (1.0 + sl2 / 100.0), 2)
+                if worst_px >= sl_trig:
+                    _close_leg(leg, sl_trig, sl_k, bar, "SL", exit_spot=worst_spot)
+                else:
+                    surviving.append(leg)
+            open_legs = surviving
+
+            # Reversal / initial entry at candle open
+            if new_sig in ("LONG", "SHORT") and new_sig != signal:
+                if open_legs:
+                    for leg in open_legs:
+                        ex_px, ex_k = _opt_px(leg["strike"], leg["opt"], bar["hhmm"], bar["open"], t_yrs, field="open")
+                        _close_leg(leg, ex_px, ex_k, bar, "reversal", exit_spot=bar["open"])
+                    open_legs = []
+                opt = "PE" if new_sig == "LONG" else "CE"
+                leg_specs = []
+                if use1:
+                    leg_specs.append(("LEG1", prem1))
+                if use2:
+                    leg_specs.append(("LEG2", prem2))
+                for ltag, lprem in leg_specs:
+                    picked, in_k = _pick_strike(bar["open"], t_yrs, opt, lprem, bar["hhmm"])
+                    if picked:
+                        if in_k:
+                            kotak_hits += 1
+                        else:
+                            bsm_hits += 1
+                        k_st, px_in = picked
+                        open_legs.append({
+                            "symbol": f"NIFTY {expiry} {k_st}{opt}",
+                            "tag": ltag,
+                            "signal": new_sig,
+                            "opt": opt,
+                            "strike": k_st,
+                            "entry": px_in,
+                            "in_kotak": in_k,
+                            "entry_time": f"{bar['hhmm']}:00",
+                            "entry_spot": bar["open"],
+                        })
+            signal = new_sig
+
+        if kotak_hits and not bsm_hits:
+            price_source = "Kotak Historical"
+        elif kotak_hits and bsm_hits:
+            price_source = "Mixed (Kotak + BSM)"
+        else:
+            price_source = "Black-Scholes (fallback)"
+
+        total_pnl = round(sum(t["realized"] for t in closed_legs), 2)
+        wins = sum(1 for t in closed_legs if t["realized"] > 0)
+        losses = sum(1 for t in closed_legs if t["realized"] < 0)
+        markers = self._build_trade_markers(candles, [], closed_legs)
+
+        return {
+            "ok": True,
+            "error": None,
+            "session_date": chart["session_date"],
+            "is_today": chart["is_today"],
+            "timeframe": chart["timeframe"],
+            "sma_period": chart["sma_period"],
+            "threshold_pct": chart["threshold_pct"],
+            "expiry": str(expiry),
+            "iv_pct": round(sigma * 100, 1),
+            "price_source": price_source,
+            "total_pnl": total_pnl,
+            "wins": wins,
+            "losses": losses,
+            "trades": closed_legs,
+            "markers": markers,
         }
 
     # ---------- control ----------

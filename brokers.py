@@ -1,7 +1,7 @@
 """Paper broker (simulation) + Kotak Neo live broker with same interface."""
 import time
 import uuid
-from config import now_tz
+from config import now_tz, get_tz
 
 
 class PaperBroker:
@@ -81,10 +81,37 @@ class KotakBroker:
             lots=int(float(cfg.get("LOTS", 1))),
         )
 
+    def _make_client(self, consumer_key: str):
+        from neo_api_client import NeoAPI
+        import httpx
+        transport = httpx.HTTPTransport(
+            local_address="0.0.0.0",
+            http2=True,
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+        )
+        return NeoAPI(
+            environment=self.cfg.get("KOTAK_ENVIRONMENT", "prod"),
+            consumer_key=consumer_key,
+            transport=transport,
+        )
+
+    def ensure_data_client(self):
+        """Initialize a read-only NeoAPI client (consumer_key only, no 2FA required)."""
+        if self.client is not None:
+            return self.client
+        ck = str(self.cfg.get("KOTAK_CONSUMER_KEY", "")).strip()
+        if not ck:
+            return None
+        try:
+            self.client = self._make_client(ck)
+            return self.client
+        except Exception:
+            return None
+
     def login(self, totp_code: str = ""):
         try:
-            from neo_api_client import NeoAPI
-        except ImportError as e:
+            from neo_api_client import NeoAPI  # noqa: F401
+        except ImportError:
             self.login_error = "kotakneoapi not installed. pip install git+https://github.com/Kotak-Neo/kotak-neo-api-v2.git@v2.0.2#egg=neo_api_client"
             return False, self.login_error
         try:
@@ -100,17 +127,7 @@ class KotakBroker:
                 totp_code = pyotp.TOTP(secret).now()
             if not totp_code:
                 raise RuntimeError("TOTP required: enter current authenticator code on web page.")
-            import httpx
-            transport = httpx.HTTPTransport(
-                local_address="0.0.0.0",
-                http2=True,
-                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
-            )
-            self.client = NeoAPI(
-                environment=self.cfg.get("KOTAK_ENVIRONMENT", "prod"),
-                consumer_key=ck,
-                transport=transport,
-            )
+            self.client = self._make_client(ck)
             r1 = self.client.totp_login(mobile_number=mob, ucc=ucc, totp=totp_code)
             if not isinstance(r1, dict) or r1.get("stat") == "Not_Ok" or "error" in r1 or "Error" in r1 or not isinstance(r1.get("data"), dict):
                 raise RuntimeError(f"totp_login failed: {r1}")
@@ -125,28 +142,113 @@ class KotakBroker:
             return False, self.login_error
 
     # ---- live helpers (best-effort; paper-simulated MTM still shown) ----
-    def find_option_symbol(self, strike, opt, expiry_date):
-        """Search scrip master for NIFTY option trading symbol. Returns string symbol or None."""
+    def _search_option_row(self, strike, opt, expiry_date):
+        """Return matching NIFTY option row dict from Kotak scrip master, or None."""
         try:
+            client = self.ensure_data_client()
+            if not client:
+                return None
             exp_fmt = expiry_date.strftime("%d%b%Y").upper()
-            res = self.client.search_scrip(exchange_segment="nse_fo", symbol="NIFTY",
-                                           expiry=exp_fmt, option_type="CE" if opt == "CE" else "PE",
-                                           strike_price=str(strike))
+            res = client.search_scrip(exchange_segment="nse_fo", symbol="NIFTY",
+                                      expiry=exp_fmt, option_type="CE" if opt == "CE" else "PE",
+                                      strike_price=str(strike))
             data = res if isinstance(res, list) else res.get("data", []) if isinstance(res, dict) else []
             if isinstance(data, list) and data:
                 # search_scrip uses substring match on pSymbolName; prefer exact NIFTY match
                 exact = [r for r in data if str(r.get("pSymbolName", "")).strip().upper() == "NIFTY"]
-                row = (exact or data)[0]
-                ts = (row.get("pTrdSymbol") or row.get("trading_symbol")
-                      or row.get("symbol") or row.get("tsym") or row.get("pSymbol"))
-                if ts is not None:
-                    ts = str(ts).strip()
-                    # numeric value is an instrument token, not a real symbol string
-                    if ts and not ts.isdigit():
-                        return ts
+                return (exact or data)[0]
         except Exception:
             pass
         return None
+
+    def find_option_symbol(self, strike, opt, expiry_date):
+        """Search scrip master for NIFTY option trading symbol. Returns string symbol or None."""
+        row = self._search_option_row(strike, opt, expiry_date)
+        if not row:
+            return None
+        ts = (row.get("pTrdSymbol") or row.get("trading_symbol")
+              or row.get("symbol") or row.get("tsym") or row.get("pSymbol"))
+        if ts is not None:
+            ts = str(ts).strip()
+            # numeric value is an instrument token, not a real symbol string
+            if ts and not ts.isdigit():
+                return ts
+        return None
+
+    def find_option_token(self, strike, opt, expiry_date):
+        """Return numeric instrument token (pSymbol) for NIFTY option, or None."""
+        row = self._search_option_row(strike, opt, expiry_date)
+        if not row:
+            return None
+        tok = row.get("pSymbol") or row.get("instrument_token") or row.get("token")
+        if tok is not None:
+            tok = str(tok).strip()
+            if tok.isdigit():
+                return tok
+        return None
+
+    def fetch_option_candles(self, strike, opt, expiry_date, session_date, interval="5m", tz_name="Asia/Kolkata"):
+        """Fetch today's/session's intraday OHLC option candles via Kotak Neo historical_data().
+        Returns { 'HH:MM': {'open': float, 'high': float, 'low': float, 'close': float} }."""
+        iv_map = {
+            "1m": "1min", "3m": "3min", "5m": "5min", "10m": "10min",
+            "15m": "15min", "30m": "30min", "60m": "60min", "1h": "60min", "1d": "D",
+        }
+        k_iv = iv_map.get(str(interval or "5m").strip().lower())
+        if not k_iv:
+            return {}
+        client = self.ensure_data_client()
+        tok = self.find_option_token(strike, opt, expiry_date)
+        if not (client and tok):
+            return {}
+        try:
+            d_str = session_date.strftime("%Y-%m-%d")
+            res = client.historical_data(
+                neosymbol=f"nse_fo|{tok}",
+                interval=k_iv,
+                from_date=d_str,
+                to_date=d_str,
+            )
+        except Exception:
+            return {}
+
+        raw_candles = []
+        if isinstance(res, dict):
+            data = res.get("data")
+            if isinstance(data, dict) and isinstance(data.get("candles"), list):
+                raw_candles = data["candles"]
+            elif isinstance(data, list):
+                raw_candles = data
+            elif isinstance(res.get("candles"), list):
+                raw_candles = res["candles"]
+        elif isinstance(res, list):
+            raw_candles = res
+
+        if not raw_candles:
+            return {}
+
+        import pandas as pd
+        tz = get_tz(tz_name)
+        out = {}
+        for c in raw_candles:
+            try:
+                if isinstance(c, (list, tuple)) and len(c) >= 5:
+                    ts_raw, o, h, l, cl = c[0], c[1], c[2], c[3], c[4]
+                elif isinstance(c, dict):
+                    ts_raw = c.get("time") or c.get("timestamp") or c.get("date")
+                    o, h, l, cl = c.get("open"), c.get("high"), c.get("low"), c.get("close")
+                else:
+                    continue
+                ts = pd.to_datetime(ts_raw, unit="s" if isinstance(ts_raw, (int, float)) else None)
+                ts = ts.tz_localize(tz) if ts.tzinfo is None else ts.tz_convert(tz)
+                if ts.date() != session_date and k_iv != "D":
+                    continue
+                out[ts.strftime("%H:%M")] = {
+                    "open": float(o), "high": float(h), "low": float(l), "close": float(cl),
+                }
+            except Exception:
+                continue
+        return out
 
     @staticmethod
     def _tick(px):

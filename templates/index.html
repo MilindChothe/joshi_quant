@@ -143,6 +143,7 @@
         <button class="start" onclick="post('/api/start')">▶ Start</button>
         <button class="stop" onclick="post('/api/stop')">⏹ Stop</button>
         <button class="sq" onclick="post('/api/squareoff')">Square-off</button>
+        <button id="btBtn" class="login" onclick="runBacktest()">📊 Backtest Today</button>
         <button onclick="save()">💾 Save settings</button>
       </div>
     </div>
@@ -227,8 +228,28 @@
       <canvas id="niftyChart" style="width:100%;height:320px;display:block"></canvas>
       <div class="small" id="chartNote">-</div>
     </div>
-    <div class="card">
-      <h3>Today's positions (open + closed)</h3>
+    <div class="card" id="btCard" style="display:none">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <h3 id="btTitle" style="margin:0">Today's Backtest Simulation</h3>
+        <button onclick="downloadTableCsv('btCard', _btSessionDate)">⬇ Download CSV</button>
+      </div>
+      <div class="small" id="btSummary"></div>
+      <table>
+        <thead>
+          <tr>
+            <th>Name</th><th>Leg</th><th>Signal</th><th>Qty</th><th>Entry</th><th>Exit</th>
+            <th>Entry time</th><th>Exit time</th><th>Spot in</th><th>Spot out</th><th>P/L</th><th>Reason</th><th>Source</th>
+          </tr>
+        </thead>
+        <tbody id="btRows"></tbody>
+      </table>
+      <div class="small">Uses Kotak Neo historical_data() option candles when configured; otherwise falls back to Black-Scholes estimates.</div>
+    </div>
+    <div class="card" id="posCard">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <h3 style="margin:0">Today's positions (open + closed)</h3>
+        <button onclick="downloadTableCsv('posCard', '')">⬇ Download CSV</button>
+      </div>
       <table>
         <thead>
           <tr>
@@ -267,7 +288,18 @@
       document.getElementById('ltpt').innerText = j.state.ltp_time || '-';
       document.getElementById('kotakmsg').innerText = (j.state.kotak_logged_in ? 'LOGGED-IN ' : '') + (j.state.kotak_msg || '') + (j.state.funds_summary ? ' | ' + j.state.funds_summary : '');
       const pc = v => `<span style="color:${v >= 0 ? '#22c55e' : '#ef4444'}">${v >= 0 ? '+' : ''}${v}</span>`;
-      if (j.summary) { document.getElementById('s_net').innerHTML = pc(j.summary.net); document.getElementById('s_un').innerHTML = pc(j.summary.unrealised); document.getElementById('s_re').innerHTML = pc(j.summary.realised); document.getElementById('s_tv').innerHTML = pc(j.summary.traded_value); }
+      if (j.summary) {
+        document.getElementById('s_net').innerHTML = pc(j.summary.net);
+        document.getElementById('s_un').innerHTML = pc(j.summary.unrealised);
+        document.getElementById('s_re').innerHTML = pc(j.summary.realised);
+        document.getElementById('s_tv').innerHTML = pc(j.summary.traded_value);
+        const btBtn = document.getElementById('btBtn');
+        if (btBtn) {
+          btBtn.disabled = !!j.summary.market_live;
+          btBtn.style.opacity = j.summary.market_live ? '0.45' : '1';
+          btBtn.title = j.summary.market_live ? 'Disabled during live market hours (09:15-15:45 IST)' : '';
+        }
+      }
       const rows = [];
       (j.state.positions || []).forEach(p => {
         const oid = p.broker_order_id ? ` oid:${p.broker_order_id}` : '';
@@ -282,6 +314,49 @@
     async function post(u, b) { await fetch(u, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b || {}) }); refresh(); }
     async function save() { const o = {}; F.filter(k => k !== 'totp').forEach(k => o[k] = document.getElementById(k).value); await post('/api/save', o); alert('saved to .env'); }
     async function kotakLogin() { const o = { totp: document.getElementById('totp').value };["KOTAK_CONSUMER_KEY", "KOTAK_CONSUMER_SECRET", "KOTAK_MOBILE_NUMBER", "KOTAK_UCC", "KOTAK_MPIN", "KOTAK_TOTP_SECRET"].forEach(k => o[k] = document.getElementById(k).value); const r = await fetch('/api/kotak_login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(o) }); alert((await r.json()).msg || 'done'); refresh(); }
+    let _btMarkers = null;
+    let _btSessionDate = '';
+    function csvFilename(dateStr) {
+      const m = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+      const w = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+      const d = dateStr ? new Date(dateStr + 'T00:00:00') : new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
+      const dd = String(d.getDate()).padStart(2, '0');
+      return `${dd}${m[d.getMonth()]}${d.getFullYear()} ${w[d.getDay()]}.csv`;
+    }
+    function downloadTableCsv(cardId, dateStr) {
+      const card = document.getElementById(cardId);
+      if (!card) return;
+      const lines = [];
+      card.querySelectorAll('table tr').forEach(tr => {
+        const cols = Array.from(tr.querySelectorAll('th,td')).map(td => `"${String(td.innerText || '').replace(/"/g, '""')}"`);
+        if (cols.length) lines.push(cols.join(','));
+      });
+      if (lines.length <= 1) return;
+      const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = csvFilename(dateStr);
+      a.click();
+      URL.revokeObjectURL(a.href);
+    }
+    async function runBacktest() {
+      const r = await fetch('/api/backtest', { method: 'POST' });
+      const bt = await r.json();
+      if (!bt.ok) { alert(bt.error || 'Backtest unavailable'); return; }
+      _btSessionDate = bt.session_date || '';
+      const card = document.getElementById('btCard');
+      card.style.display = 'block';
+      document.getElementById('btTitle').innerText = `Backtest (${bt.session_date} · ${bt.timeframe} · Expiry ${bt.expiry} · ${bt.price_source || 'BSM'})`;
+      document.getElementById('btSummary').innerText = `Simulated P/L: ${bt.total_pnl} | Legs: ${bt.trades.length} | Wins: ${bt.wins} / Losses: ${bt.losses}`;
+      const rows = (bt.trades || []).map(t =>
+        `<tr><td>${t.symbol}</td><td>${t.tag}</td><td>${t.signal}</td><td>${t.qty}</td><td>${t.entry}</td><td>${t.exit}</td>` +
+        `<td>${t.entry_time}</td><td>${t.exit_time}</td><td>${t.entry_spot}</td><td>${t.exit_spot}</td>` +
+        `<td style="color:${t.realized >= 0 ? '#22c55e' : '#ef4444'}">${t.realized}</td><td>${t.exit_reason}</td><td>${t.source || 'BSM'}</td></tr>`
+      );
+      document.getElementById('btRows').innerHTML = rows.join('') || '<tr><td colspan=13>No entry signals triggered</td></tr>';
+      _btMarkers = bt.markers || [];
+      refreshChart(true);
+    }
     let _lastChartAt = 0;
     function drawNiftyChart(d) {
       const title = document.getElementById('chartTitle');
@@ -291,7 +366,7 @@
       const sessLbl = d.is_today ? 'Today' : `Latest (${d.session_date || '-'})`;
       title.innerText = `NIFTY 50 (${d.timeframe || '5m'}) · SMA(${d.sma_period || 20}) ± ${d.threshold_pct ?? 0.1}% · ${sessLbl}`;
       const candles = d.candles || [];
-      const trades = d.trades || [];
+      const trades = (d.trades && d.trades.length) ? d.trades : (_btMarkers || []);
       if (!candles.length) {
         note.innerText = d.error || 'Waiting for candle data...';
         return;
