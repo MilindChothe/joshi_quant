@@ -76,6 +76,7 @@ class KotakBroker:
         self.logged_in = False
         self.login_error = ""
         self.sl_orders = {}  # trading_symbol -> order_id
+        self._token_cache = {}  # (strike, opt, expiry_str) -> numeric token
         self.paper = PaperBroker(
             lot_qty=int(float(cfg.get("NIFTY_LOT_QTY", 75))),
             lots=int(float(cfg.get("LOTS", 1))),
@@ -177,6 +178,9 @@ class KotakBroker:
 
     def find_option_token(self, strike, opt, expiry_date):
         """Return numeric instrument token (pSymbol) for NIFTY option, or None."""
+        ckey = (int(strike), opt, str(expiry_date))
+        if ckey in self._token_cache:
+            return self._token_cache[ckey]
         row = self._search_option_row(strike, opt, expiry_date)
         if not row:
             return None
@@ -184,8 +188,101 @@ class KotakBroker:
         if tok is not None:
             tok = str(tok).strip()
             if tok.isdigit():
+                self._token_cache[ckey] = tok
                 return tok
         return None
+
+    @staticmethod
+    def _parse_quotes_ltps(res) -> dict:
+        """Extract {str(token): float(ltp)} from Kotak Neo quotes() response."""
+        rows = res if isinstance(res, list) else res.get("data", []) if isinstance(res, dict) else []
+        out = {}
+        if not isinstance(rows, list):
+            return out
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            tok = row.get("exchange_token") or row.get("instrument_token") or row.get("tk")
+            ltp = row.get("ltp") or row.get("last_traded_price") or row.get("lp")
+            if tok is not None and ltp is not None:
+                try:
+                    val = float(ltp)
+                    if val > 0:
+                        out[str(tok).strip()] = val
+                except Exception:
+                    pass
+        return out
+
+    def fetch_ltps_for_keys(self, items) -> dict:
+        """Fetch live LTPs via Kotak quotes() for [(strike, opt, expiry_date), ...].
+        Returns {(strike, opt): ltp}."""
+        client = self.ensure_data_client()
+        if not client or not items:
+            return {}
+        tok_map = {}
+        tokens = []
+        for strike, opt, exp_dt in items:
+            tok = self.find_option_token(strike, opt, exp_dt)
+            if tok:
+                tok_map[str(tok)] = (strike, opt)
+                tokens.append({"exchange_segment": "nse_fo", "instrument_token": str(tok)})
+        if not tokens:
+            return {}
+        try:
+            res = client.quotes(instrument_tokens=tokens[:50], quote_type="ltp")
+            by_tok = self._parse_quotes_ltps(res)
+            return {tok_map[t]: px for t, px in by_tok.items() if t in tok_map}
+        except Exception:
+            return {}
+
+    def fetch_chain_ltps(self, opt: str, expiry_date, spot: float) -> dict:
+        """Fallback live option LTPs via Kotak search_scrip + quotes() when NSE blocks with 403.
+        Returns {(strike, opt): ltp} across OTM/near-ATM strikes around spot."""
+        client = self.ensure_data_client()
+        if not client:
+            return {}
+        try:
+            from expiry_utils import round_strike
+            exp_fmt = expiry_date.strftime("%d%b%Y").upper()
+            res = client.search_scrip(
+                exchange_segment="nse_fo",
+                symbol="NIFTY",
+                expiry=exp_fmt,
+                option_type="CE" if opt == "CE" else "PE",
+            )
+            data = res if isinstance(res, list) else res.get("data", []) if isinstance(res, dict) else []
+            if not isinstance(data, list) or not data:
+                return {}
+            atm = round_strike(spot, 50)
+            lo = atm - 1300 if opt == "PE" else atm - 150
+            hi = atm + 150 if opt == "PE" else atm + 1300
+            tok_map = {}
+            tokens = []
+            for row in data:
+                if str(row.get("pSymbolName", "")).strip().upper() != "NIFTY":
+                    continue
+                raw_k = row.get("dStrikePrice;") or row.get("dStrikePrice")
+                tok = row.get("pSymbol")
+                if raw_k is None or tok is None:
+                    continue
+                try:
+                    k_val = int(round(float(raw_k) / 100.0))
+                except Exception:
+                    continue
+                if lo <= k_val <= hi and str(tok).strip().isdigit():
+                    t_str = str(tok).strip()
+                    self._token_cache[(k_val, opt, str(expiry_date))] = t_str
+                    tok_map[t_str] = (k_val, opt)
+                    tokens.append({"exchange_segment": "nse_fo", "instrument_token": t_str})
+            if not tokens:
+                return {}
+            # Sort closest to ATM first in case > 50 strikes
+            tokens.sort(key=lambda x: abs(tok_map[x["instrument_token"]][0] - atm))
+            q_res = client.quotes(instrument_tokens=tokens[:50], quote_type="ltp")
+            by_tok = self._parse_quotes_ltps(q_res)
+            return {tok_map[t]: px for t, px in by_tok.items() if t in tok_map}
+        except Exception:
+            return {}
 
     def fetch_option_candles(self, strike, opt, expiry_date, session_date, interval="5m", tz_name="Asia/Kolkata"):
         """Fetch today's/session's intraday OHLC option candles via Kotak Neo historical_data().

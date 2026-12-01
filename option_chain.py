@@ -1,30 +1,63 @@
 """Live NSE option-chain fetch (v3, Oct-2026) + <=target strike picker."""
+import threading
+import time
 import requests
 from datetime import date
 from config import today_tz
 
 BASE = "https://www.nseindia.com"
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept": "application/json,text/plain,*/*",
     "Accept-Language": "en-US,en;q=0.9",
+    "Accept-Encoding": "gzip, deflate",
     "Referer": "https://www.nseindia.com/option-chain",
+    "Connection": "keep-alive",
 }
 
+_SESS_LOCK = threading.Lock()
+_CACHED_SESSION = None
+_CACHED_AT = 0.0
 
-def _session():
+
+def _build_session():
     s = requests.Session()
     s.headers.update(HEADERS)
     s.get(BASE, timeout=15)
+    try:
+        s.get(f"{BASE}/option-chain", timeout=15)
+    except Exception:
+        pass
     return s
 
 
-def contract_info(symbol="NIFTY", session=None):
+def _session(force_new: bool = False):
+    global _CACHED_SESSION, _CACHED_AT
+    with _SESS_LOCK:
+        if force_new or _CACHED_SESSION is None or (time.time() - _CACHED_AT > 900):
+            _CACHED_SESSION = _build_session()
+            _CACHED_AT = time.time()
+        return _CACHED_SESSION
+
+
+def _get_json(url: str, params=None, session=None, allow_retry: bool = True):
     s = session or _session()
-    r = s.get(f"{BASE}/api/option-chain-contract-info",
-              params={"symbol": symbol}, timeout=15)
+    r = s.get(url, params=params, timeout=15)
+    if r.status_code in (401, 403) and allow_retry:
+        time.sleep(0.5)
+        s = _session(force_new=True)
+        r = s.get(url, params=params, timeout=15)
     r.raise_for_status()
     return r.json(), s
+
+
+def contract_info(symbol="NIFTY", session=None):
+    return _get_json(
+        f"{BASE}/api/option-chain-contract-info",
+        params={"symbol": symbol},
+        session=session,
+        allow_retry=(session is None),
+    )
 
 
 def fetch_chain_v3(symbol="NIFTY", expiry: date = None, session=None):
@@ -38,9 +71,12 @@ def fetch_chain_v3(symbol="NIFTY", expiry: date = None, session=None):
         exps = info.get("expiryDates", [])
         if exps:
             params["expiry"] = exps[0]
-    r = s.get(f"{BASE}/api/option-chain-v3", params=params, timeout=15)
-    r.raise_for_status()
-    return r.json(), s
+    return _get_json(
+        f"{BASE}/api/option-chain-v3",
+        params=params,
+        session=s,
+        allow_retry=(session is None),
+    )
 
 
 def _rows(chain):

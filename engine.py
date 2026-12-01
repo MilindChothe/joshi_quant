@@ -13,7 +13,7 @@ from telegram_utils import send_telegram, positions_text
 
 
 class Engine:
-    _rev = 8
+    _rev = 9
 
     def __init__(self):
         self.running = False
@@ -29,6 +29,7 @@ class Engine:
         }
         self.paper = PaperBroker()
         self.kotak = None
+        self._data_kb = None
         self._last_tg = 0.0
         self._last_cycle = ""
         self._ohlc_cache = None  # (key, timestamp, df)
@@ -807,19 +808,18 @@ class Engine:
             else:
                 hit = self.paper.check_sl(p, sl_pct=sl2)
             if hit:
-                # Confirm on a fresh live print (never close on a stale/model quote).
-                # Hold position if chain blocked.
+                # Confirm on a fresh live print (NSE first, Kotak quotes fallback).
+                # Hold position if both feeds are unavailable.
                 exit_src = "LAST"
                 try:
-                    from option_chain import fetch_chain_v3 as _fc, ltps_for as _lt
                     from datetime import datetime as _dt
                     _exp = _dt.strptime(p["expiry"], "%Y-%m-%d").date()
-                    _ch, _ = _fc("NIFTY", _exp)
-                    _live = _lt(_ch).get((p.get("strike"), p.get("opt")))
+                    _ltps, _src_tag = self._live_ltps_for([(p.get("strike"), p.get("opt"), _exp)], _exp, cfg)
+                    _live = _ltps.get((p.get("strike"), p.get("opt")))
                     if _live:
                         p["ltp"] = _live
                         p["pnl"] = round((p["entry"] - _live) * abs(p["qty"]), 2)
-                        exit_src = "LIVE"
+                        exit_src = _src_tag
                         # re-check breach on live print before closing
                         hit = self.paper.check_sl(p, sl_points=sl1 if "LEG1" in tag else None,
                                                   sl_pct=None if "LEG1" in tag else sl2)
@@ -848,6 +848,7 @@ class Engine:
 
         # reversal entry
         prev = self.state.get("signal", "FLAT")
+        entered = True
         if new_signal in ("LONG", "SHORT") and new_signal != prev:
             # exit opposite
             if self.paper.positions:
@@ -860,19 +861,55 @@ class Engine:
                 self.log(f"reversal {prev}->{new_signal}: old legs closed")
                 if mode == "live":
                     self._live_cover_all(cfg, shut, "reversal")
-            self._enter_legs(new_signal, spot, cfg)
+            entered = self._enter_legs(new_signal, spot, cfg)
 
+        resolved_sig = new_signal if (entered or self.paper.positions) else "FLAT"
         with self.lock:
             self.state["prev_signal"] = prev
-            self.state["signal"] = new_signal
+            self.state["signal"] = resolved_sig
             self.state["positions"] = [dict(p) for p in self.paper.positions]
             self.state["realized"] = self.paper.realized
             self.state["day_pnl"] = self.paper.update_mtm(spot)
             self.state["note"] = f"in session, {timeframe} SMA {sma:.1f}"
         self._maybe_telegram(cfg)
 
+    def _data_kotak(self, cfg=None):
+        """Return active KotakBroker or read-only data client using KOTAK_CONSUMER_KEY."""
+        if self.kotak and self.kotak.client:
+            return self.kotak
+        cfg = cfg or get_config()
+        ck = str(cfg.get("KOTAK_CONSUMER_KEY", "")).strip()
+        if not ck:
+            return None
+        if self._data_kb is None or self._data_kb.cfg.get("KOTAK_CONSUMER_KEY") != ck:
+            self._data_kb = KotakBroker(cfg)
+        return self._data_kb
+
+    def _live_ltps_for(self, items, exp_obj, cfg=None):
+        """Fetch live LTPs from NSE option chain, falling back to Kotak quotes() on 403/failure.
+        Returns ({(strike, opt): ltp}, source_tag)."""
+        nse_err = None
+        try:
+            from option_chain import fetch_chain_v3, ltps_for
+            ch, _ = fetch_chain_v3("NIFTY", exp_obj)
+            ltps = ltps_for(ch)
+            if ltps:
+                return ltps, "LIVE"
+        except Exception as e:
+            nse_err = e
+
+        kb = self._data_kotak(cfg)
+        if kb and hasattr(kb, "fetch_ltps_for_keys"):
+            k_ltps = kb.fetch_ltps_for_keys(items)
+            if k_ltps:
+                return k_ltps, "KOTAK"
+
+        if nse_err:
+            raise nse_err
+        return {}, "LAST"
+
     def _refresh_live_ltps(self, max_age_s=None):
-        """Overwrite open-leg LTPs with NSE chain prints. Returns True if refreshed."""
+        """Overwrite open-leg LTPs with NSE chain prints (or Kotak quotes fallback). Returns True if refreshed."""
         if not self.paper.positions:
             return False
         if max_age_s is None:
@@ -883,11 +920,13 @@ class Engine:
         if max_age_s and time.time() - getattr(self, "_last_ltp", 0) < max_age_s:
             return True  # recent enough
         try:
-            from option_chain import fetch_chain_v3, ltps_for
             from datetime import datetime as _dt
             exp_obj = _dt.strptime(self.paper.positions[0]["expiry"], "%Y-%m-%d").date()
-            ch, _ = fetch_chain_v3("NIFTY", exp_obj)
-            ltps = ltps_for(ch)
+            items = [
+                (p.get("strike"), p.get("opt"), _dt.strptime(p["expiry"], "%Y-%m-%d").date())
+                for p in self.paper.positions
+            ]
+            ltps, src_tag = self._live_ltps_for(items, exp_obj)
             n = 0
             for p in self.paper.positions:
                 key = (p.get("strike"), p.get("opt"))
@@ -900,7 +939,8 @@ class Engine:
             if n:
                 with self.lock:
                     self.state["ltp_time"] = now_tz().strftime("%H:%M:%S")
-                self.log(f"LTP refresh: " + ", ".join(
+                via = " [Kotak]" if src_tag == "KOTAK" else ""
+                self.log(f"LTP refresh{via}: " + ", ".join(
                     f"{p['strike']}{p['opt']}={p['ltp']}" for p in self.paper.positions))
             return n > 0
         except Exception as e:
@@ -980,7 +1020,7 @@ class Engine:
             use_leg2 = False
         if not (use_leg1 or use_leg2):
             self.log("no active legs configured (ACTIVE_LEGS / SHORT_PREMIUM <= 0), entry skipped")
-            return
+            return False
 
         targets = []
         if use_leg1:
@@ -998,9 +1038,10 @@ class Engine:
         except Exception:
             expiry = resolve_expiry(today_tz(), wd, nxt)
         opt = "PE" if signal == "LONG" else "CE"  # long->sell PUT, short->sell CALL
-        # LIVE-ONLY entries: strikes + premiums from NSE chain prints. No model.
-        # If chain blocked or no strikes <= target, no entry this signal.
+        # LIVE-ONLY entries: strikes + premiums from NSE chain prints (or Kotak quotes fallback).
         picked = []
+        chain_src = "LIVE-CHAIN"
+        nse_err = None
         try:
             from option_chain import fetch_chain_v3, pick_strikes
             ch, _ = fetch_chain_v3("NIFTY", expiry)
@@ -1009,11 +1050,26 @@ class Engine:
                 c = picks["CE"] if opt == "CE" else picks["PE"]
                 if not c:
                     self.log(f"chain {expiry}: no strike <={prem} for {tag}, entry skipped")
-                    return
+                    return False
                 picked.append((tag, c[0], c[1], sl_pts, sl_pct))
         except Exception as e:
-            self.log(f"chain fetch failed, entry skipped: {str(e)[:120]}")
-            return
+            nse_err = e
+
+        if not picked:
+            kb = self._data_kotak(cfg)
+            k_ltps = kb.fetch_chain_ltps(opt, expiry, spot) if (kb and hasattr(kb, "fetch_chain_ltps")) else {}
+            if k_ltps:
+                chain_src = "KOTAK-QUOTES"
+                for tag, prem, sl_pts, sl_pct in targets:
+                    cands = [(k, px) for (k, o), px in k_ltps.items() if o == opt and 0 < px <= prem]
+                    if not cands:
+                        self.log(f"Kotak chain {expiry}: no strike <={prem} for {tag}, entry skipped")
+                        return False
+                    k_best, px_best = max(cands, key=lambda x: x[1])
+                    picked.append((tag, k_best, px_best, sl_pts, sl_pct))
+            else:
+                self.log(f"chain fetch failed, entry skipped: {str(nse_err)[:120]}")
+                return False
 
         paper_legs = []
         for tag, kk, pxx, sl_pts, sl_pct in picked:
@@ -1026,7 +1082,7 @@ class Engine:
         legs_desc = " / ".join(f"{kk}@{pxx}" for _, kk, pxx, _, _ in paper_legs)
         targets_desc = "/".join(str(p) for _, p, _, _ in targets)
         self.log(f"{signal}: SHORT {opt} {legs_desc} "
-                 f"(active={active}, target <={targets_desc}) spot {spot:.0f} expiry {expiry} [LIVE-CHAIN]")
+                 f"(active={active}, target <={targets_desc}) spot {spot:.0f} expiry {expiry} [{chain_src}]")
         with self.lock:
             self.state["expiry"] = str(expiry)
         if mode == "live":
@@ -1075,8 +1131,10 @@ class Engine:
                         self.paper.close(live_legs[0]["id"], reason="leg-failed")
                         self.record_closed(shut, "leg-failed")
                         self._live_cover_all(cfg, shut, "single-leg-fail")
+                        return False
                     elif len(live_legs) == 0:
                         self.log("LIVE: order placement failed - no positions opened")
+                        return False
                 except Exception as e:
                     self.log(f"live sell failed: {e} - removing all paper legs for this entry")
                     for p, *_ in paper_legs:
@@ -1084,8 +1142,10 @@ class Engine:
                             self.paper.close(p["id"], reason="live-error")
                         except Exception:
                             pass
+                    return False
             else:
                 self.log("live mode but Kotak not logged in - paper legs only, login first")
+        return True
 
     def _maybe_telegram(self, cfg, force=False, note=""):
         now = time.time()
